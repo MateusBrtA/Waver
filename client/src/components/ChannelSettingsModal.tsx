@@ -12,6 +12,7 @@ import {
   User,
 } from '../types';
 import { useEscapeToClose } from '../lib/useEscapeToClose';
+import { useDismiss } from '../lib/useDismiss';
 
 interface ChannelSettingsModalProps {
   channel: Channel;
@@ -63,6 +64,7 @@ export const ChannelSettingsModal: React.FC<ChannelSettingsModalProps> = ({
   const [selectedTargetId, setSelectedTargetId] = useState<string>('role-everyone');
   const [permSearch, setPermSearch] = useState('');
   const [showAddTarget, setShowAddTarget] = useState(false);
+  useDismiss(showAddTarget, () => setShowAddTarget(false), [], { scope: 'add-target', escape: false });
 
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState('');
@@ -426,6 +428,7 @@ export const ChannelSettingsModal: React.FC<ChannelSettingsModalProps> = ({
                       <span className="font-bold uppercase tracking-wider text-[11px] text-[#949ba4]">Cargos / Membros</span>
                       <button
                         type="button"
+                        data-dismiss-scope="add-target"
                         onClick={() => setShowAddTarget((v) => !v)}
                         className="p-1 rounded hover:bg-[#35373c] text-[#b5bac1] hover:text-white cursor-pointer"
                         title="Adicionar cargo ou membro"
@@ -435,7 +438,10 @@ export const ChannelSettingsModal: React.FC<ChannelSettingsModalProps> = ({
                     </div>
 
                     {showAddTarget && (
-                      <div className="bg-[#111214] border border-white/15 rounded-lg p-1.5 space-y-1 max-h-48 overflow-y-auto mb-2">
+                      <div
+                        data-dismiss-scope="add-target"
+                        className="bg-[#111214] border border-white/15 rounded-lg p-1.5 space-y-1 max-h-48 overflow-y-auto mb-2"
+                      >
                         {unaddedRoles.map((r) => (
                           <button
                             key={r.id}

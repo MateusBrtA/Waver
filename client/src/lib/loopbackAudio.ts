@@ -66,14 +66,20 @@ registerProcessor('pulsecord-loopback-pcm', LoopbackPcmProcessor);
 
 export interface LoopbackBridgeHandle {
   track: MediaStreamTrack;
+  /** 'app' = só o som do app da janela; 'system' = PC inteiro sem o Waver */
+  scope: 'app' | 'system';
   stop: () => void;
 }
 
-export async function createProcessLoopbackAudioTrack(): Promise<LoopbackBridgeHandle | null> {
+export async function createProcessLoopbackAudioTrack(opts?: { windowSourceId?: string }): Promise<LoopbackBridgeHandle | null> {
   if (!window.electronAPI?.startProcessLoopback || !window.electronAPI?.onLoopbackPcm) return null;
 
-  const started = await window.electronAPI.startProcessLoopback();
-  if (!started?.ok) return null;
+  const started = await window.electronAPI.startProcessLoopback(opts);
+  if (!started?.ok) {
+    // o motivo (tempo esgotado, ERR: da ativação do Windows, .exe não encontrado) ajuda a entender "tela sem som"
+    console.warn('[Loopback] helper de áudio não abriu:', started?.error || 'sem detalhe');
+    return null;
+  }
 
   const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
   if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
@@ -119,6 +125,7 @@ export async function createProcessLoopbackAudioTrack(): Promise<LoopbackBridgeH
   let stopped = false;
   return {
     track,
+    scope: started.scope === 'app' ? 'app' : 'system',
     stop: () => {
       if (stopped) return;
       stopped = true;

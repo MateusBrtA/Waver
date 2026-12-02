@@ -10,6 +10,69 @@ const APP_ID = 'com.pulsecord.app';
 const SHARE_KEY = 'HKCU\\Software\\Classes\\*\\shell\\PulseCord';
 const MAX_SHARE_BYTES = 1024 * 1024 * 1024; // 1 GB por arquivo
 
+// ---------------- Atalhos e ícone (uma vez por versão)
+// Logo antiga ou página em branco no lugar do ícone: um atalho velho ("PulseCord", de antes do novo nome) com a
+// mesma identidade do app, apontando para um .exe que não existe mais, e o cache de ícones do Windows guardando
+// o desenho antigo. Arruma só atalhos do próprio app (pelo nome ou pelo .exe) e pede ao Windows para recarregar.
+function repairOldShortcuts(target, programs, dirs = {}) {
+  const marker = dirs.marker || path.join(app.getPath('userData'), 'shortcuts-fixed.json');
+  try {
+    if (JSON.parse(fs.readFileSync(marker, 'utf8')).version === app.getVersion()) return;
+  } catch {}
+  const ours = (file, t) =>
+    /^(pulsecord|waver)( \(\d+\))?\.lnk$/i.test(path.basename(file)) || /^(pulsecord|waver)[^\\/]*\.exe$/i.test(path.basename(t || ''));
+  const write = (file, mode) =>
+    shell.writeShortcutLink(file, mode, { target, appUserModelId: APP_ID, description: 'Waver', icon: target, iconIndex: 0 });
+  const scan = (dir, kind) => {
+    let names = [];
+    try {
+      names = fs.readdirSync(dir).filter((n) => n.toLowerCase().endsWith('.lnk'));
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const file = path.join(dir, name);
+      let link;
+      try {
+        link = shell.readShortcutLink(file);
+      } catch {
+        continue;
+      }
+      if (!ours(file, link.target)) continue;
+      try {
+        if (link.target && path.resolve(link.target).toLowerCase() === path.resolve(target).toLowerCase()) {
+          // o mesmo app: regrava com o ícone explícito (o Windows lê de novo o desenho)
+          write(file, 'replace');
+        } else if (!link.target || !fs.existsSync(link.target)) {
+          if (kind === 'start') {
+            fs.rmSync(file, { force: true }); // o Waver.lnk certo é criado logo abaixo
+          } else if (kind === 'pinned') {
+            write(file, 'replace'); // fixado na barra de tarefas: muda o destino sem renomear (senão some da barra)
+          } else {
+            const renamed = path.join(dir, 'Waver.lnk');
+            if (/^pulsecord/i.test(name) && !fs.existsSync(renamed)) {
+              write(renamed, 'create');
+              fs.rmSync(file, { force: true });
+            } else write(file, 'replace');
+          }
+        }
+        // aponta para outro .exe que existe (outra cópia do app): não mexe
+      } catch {}
+    }
+  };
+  scan(programs, 'start');
+  scan(dirs.desktop || app.getPath('desktop'), 'desktop');
+  scan(dirs.pinned || path.join(app.getPath('appData'), 'Microsoft', 'Internet Explorer', 'Quick Launch', 'User Pinned', 'TaskBar'), 'pinned');
+  // recarrega o cache de ícones do Windows (sem isso, a logo antiga continua aparecendo até reiniciar, às vezes nem assim)
+  try {
+    const ie4uinit = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'ie4uinit.exe');
+    if (!dirs.noRefresh && fs.existsSync(ie4uinit)) execFile(ie4uinit, ['-show'], { windowsHide: true, timeout: 20000 }, () => {});
+  } catch {}
+  try {
+    fs.writeFileSync(marker, JSON.stringify({ version: app.getVersion(), at: Date.now() }));
+  } catch {}
+}
+
 function setupDesktopIntegration({ getWindow, showWindow, iconPath, getActivityDetector }) {
   if (process.platform === 'win32') app.setAppUserModelId(APP_ID);
 
@@ -61,11 +124,7 @@ function setupDesktopIntegration({ getWindow, showWindow, iconPath, getActivityD
       const target = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
       const programs = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs');
       const lnk = path.join(programs, 'Waver.lnk');
-      // atalho do nome antigo apontando para este mesmo app: sai (senão ficariam dois no Menu Iniciar)
-      try {
-        const old = path.join(programs, 'PulseCord.lnk');
-        if (fs.existsSync(old) && shell.readShortcutLink(old).target === target) fs.rmSync(old, { force: true });
-      } catch {}
+      repairOldShortcuts(target, programs);
       let current = null;
       try {
         current = shell.readShortcutLink(lnk);
@@ -402,4 +461,4 @@ function setupDesktopIntegration({ getWindow, showWindow, iconPath, getActivityD
   return { handleArgv };
 }
 
-module.exports = { setupDesktopIntegration };
+module.exports = { repairOldShortcuts, setupDesktopIntegration };

@@ -88,6 +88,8 @@ interface SidebarProps {
   hideMutedChannels?: boolean;
   /** canais de texto com mensagens novas (bolinha branca à direita) */
   unreadChannelIds?: Set<string>;
+  /** menções a mim não vistas, por canal */
+  mentionCounts?: Record<string, number>;
   activeTextChannelId: string;
   activeVoiceChannelId: string | null;
   activeVoiceLabel: string;
@@ -181,6 +183,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pinnedChannelIds,
   mutedChannelIds,
   unreadChannelIds,
+  mentionCounts,
   hideMutedChannels = false,
   activeTextChannelId,
   activeVoiceChannelId,
@@ -806,6 +809,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 if (ch.type === 'text') {
                   const selected = viewMode === 'chat' && activeTextChannelId === ch.id;
                   const hasUnread = !selected && !isMuted && Boolean(unreadChannelIds?.has(ch.id));
+                  const mentionCount = selected ? 0 : mentionCounts?.[ch.id] || 0;
                   const canDelete =
                     channels.filter((x) => x.type === 'text').length > 1 &&
                     (canManageChannels || ch.createdBy === user.displayName);
@@ -872,8 +876,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         )}
-                        {hasUnread && (
-                          <span className="w-2 h-2 ml-1 mr-0.5 rounded-full bg-white shrink-0" title="Mensagens novas" />
+                        {mentionCount > 0 ? (
+                          <span
+                            className="ml-1 min-w-[18px] h-[16px] px-1 rounded-full bg-[#f23f42] text-white text-[11px] font-bold leading-[16px] text-center shrink-0"
+                            title={`${mentionCount} ${mentionCount === 1 ? 'menção' : 'menções'} a você`}
+                          >
+                            {mentionCount > 99 ? '99+' : mentionCount}
+                          </span>
+                        ) : (
+                          hasUnread && <span className="w-2 h-2 ml-1 mr-0.5 rounded-full bg-white shrink-0" title="Mensagens novas" />
                         )}
                       </div>
                     </div>

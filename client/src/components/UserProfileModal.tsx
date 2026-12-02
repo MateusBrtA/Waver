@@ -25,6 +25,7 @@ import { CONNECTION_PLATFORM_OPTIONS, ConnectionCard } from './ConnectionBadge';
 import { useEscapeToClose } from '../lib/useEscapeToClose';
 import { formatActivityElapsed } from '../lib/activity';
 import { EmojiPickerPopover } from './EmojiPicker';
+import { durationChoices, formatUntil, getStatusUntil, setStatusUntil } from '../lib/statusTimer';
 
 const BANNER_COLORS = ['#5865F2', '#7c3aed', '#23a55a', '#db2777', '#ea580c', '#0284c7', '#dc2626', '#1e1f22'];
 const STATUS_OPTIONS: Array<{ value: PresenceStatus; label: string; dot: string }> = [
@@ -103,6 +104,9 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const [statusType, setStatusType] = useState<PresenceStatus>(user.statusType || 'online');
   const [customStatusEmoji, setCustomStatusEmoji] = useState(user.customStatusEmoji || '');
   const [customStatusText, setCustomStatusText] = useState(user.customStatusText || '');
+  // até quando o balão vale (só faz sentido no próprio perfil, que é onde dá para editar)
+  const [customUntil, setCustomUntil] = useState<number | null>(() => getStatusUntil().custom);
+  const [customUntilKey, setCustomUntilKey] = useState('');
   const [bannerColor, setBannerColor] = useState(user.bannerColor || user.avatarColor || '#5865F2');
   const [avatarDecoration, setAvatarDecoration] = useState(user.avatarDecoration || 'none');
   const [nameStyle, setNameStyle] = useState(user.nameStyle || 'default');
@@ -671,6 +675,31 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                       className="flex-1 bg-[#1e1f22] border border-[#3f4147] rounded-lg px-3 py-2 text-white outline-none focus:border-[#5865f2]"
                     />
                   </div>
+                  {(customStatusText.trim() || customStatusEmoji.trim()) && (
+                    <div className="flex items-center gap-1 flex-wrap text-[11px]">
+                      <span className="text-[#949ba4] mr-1">Limpar o balão:</span>
+                      {durationChoices().map((c) => {
+                        const on = c.until === null ? !customUntil : Boolean(customUntil) && customUntilKey === c.key;
+                        return (
+                          <button
+                            key={c.key}
+                            type="button"
+                            onClick={() => {
+                              setStatusUntil({ custom: c.until });
+                              setCustomUntil(c.until);
+                              setCustomUntilKey(c.key);
+                            }}
+                            className={`px-2 py-0.5 rounded-full font-semibold cursor-pointer transition ${
+                              on ? 'bg-[#5865f2] text-white' : 'bg-[#1e1f22] text-[#b5bac1] hover:text-white'
+                            }`}
+                          >
+                            {c.key === 'never' ? 'Nunca' : c.label}
+                          </button>
+                        );
+                      })}
+                      {customUntil && <span className="text-[#949ba4] ml-1">({formatUntil(customUntil)})</span>}
+                    </div>
+                  )}
                   <div className="flex gap-1 flex-wrap">
                     <button
                       type="button"

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -103,6 +104,7 @@ namespace PulseCordLoopback
     {
         public const string VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK = "VAD\\Process_Loopback";
         public const int AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 1;
+        public const int PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0;
         public const int PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE = 1;
         public const int AUDCLNT_SHAREMODE_SHARED = 0;
         public const uint AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000;
@@ -129,6 +131,17 @@ namespace PulseCordLoopback
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr hObject);
+
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
     }
 
     [ComVisible(true)]
@@ -167,6 +180,31 @@ namespace PulseCordLoopback
     {
         private static volatile bool _running = true;
 
+        // Dono de verdade do som de uma janela. Apps da loja ficam dentro do ApplicationFrameHost:
+        // o processo que toca o som é o da janela filha.
+        private static uint ResolveWindowPid(IntPtr hwnd)
+        {
+            uint pid;
+            Native.GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == 0) return 0;
+            string name = "";
+            try { name = Process.GetProcessById((int)pid).ProcessName; } catch { }
+            if (string.Equals(name, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+            {
+                uint inner = 0;
+                uint frame = pid;
+                Native.EnumChildWindows(hwnd, (child, _) =>
+                {
+                    uint p;
+                    Native.GetWindowThreadProcessId(child, out p);
+                    if (p != 0 && p != frame) { inner = p; return false; }
+                    return true;
+                }, IntPtr.Zero);
+                if (inner != 0) return inner;
+            }
+            return pid;
+        }
+
         [MTAThread]
         private static int Main(string[] args)
         {
@@ -176,8 +214,41 @@ namespace PulseCordLoopback
                 return 2;
             }
 
-            uint targetPid;
-            if (!uint.TryParse(args[0], out targetPid) || targetPid == 0)
+            // <pid>                    -> som do PC inteiro MENOS esse processo (e os filhos dele)
+            // --include <pid>          -> só o som desse processo (e dos filhos)
+            // --include-window <hwnd>  -> só o som do app dono dessa janela
+            uint targetPid = 0;
+            int loopbackMode = Native.PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+            if (args[0] == "--include-window" || args[0] == "--include")
+            {
+                if (args.Length < 2)
+                {
+                    Console.Error.WriteLine("ERR: missing target");
+                    return 2;
+                }
+                if (args[0] == "--include-window")
+                {
+                    long hwndValue;
+                    if (!long.TryParse(args[1], out hwndValue) || hwndValue == 0 || !Native.IsWindow(new IntPtr(hwndValue)))
+                    {
+                        Console.Error.WriteLine("ERR: invalid window");
+                        return 2;
+                    }
+                    targetPid = ResolveWindowPid(new IntPtr(hwndValue));
+                }
+                else if (!uint.TryParse(args[1], out targetPid))
+                {
+                    targetPid = 0;
+                }
+                if (targetPid == 0)
+                {
+                    Console.Error.WriteLine("ERR: invalid PID");
+                    return 2;
+                }
+                loopbackMode = Native.PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+                Console.Error.WriteLine("TARGET " + targetPid);
+            }
+            else if (!uint.TryParse(args[0], out targetPid) || targetPid == 0)
             {
                 Console.Error.WriteLine("ERR: invalid PID");
                 return 2;
@@ -214,7 +285,7 @@ namespace PulseCordLoopback
                     ProcessLoopbackParams = new PROCESS_LOOPBACK_PARAMS
                     {
                         TargetProcessId = targetPid,
-                        ProcessLoopbackMode = Native.PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                        ProcessLoopbackMode = loopbackMode
                     }
                 };
 

@@ -27,6 +27,7 @@ import {
   RsvpStatus,
   SearchFilters,
   ServerEvent,
+  MentionItem,
 } from '../types';
 
 export function normalizeServerUrl(input: string): string {
@@ -469,6 +470,14 @@ export class ApiClient {
       `/api/channels/${encodeURIComponent(channelId)}/threads/${encodeURIComponent(parentId)}/messages/${encodeURIComponent(messageId)}`,
       { method: 'DELETE' }
     );
+  }
+
+  /** mensagens que me marcaram (servidor 4.6+) */
+  getMentions(since?: number, limit = 50) {
+    const qs = new URLSearchParams();
+    if (since) qs.set('since', String(Math.floor(since)));
+    qs.set('limit', String(limit));
+    return this.request<{ mentions: MentionItem[]; total: number }>(`/api/mentions?${qs.toString()}`);
   }
 
   getEvents() {

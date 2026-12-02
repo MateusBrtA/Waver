@@ -12,6 +12,7 @@ import { Avatar, NAME_STYLES } from './Avatar';
 import { ConnectionIcon, getConnectionInfo } from './ConnectionBadge';
 import { ProfileEffectLayer } from './ProfileEffect';
 import { formatActivityElapsed } from '../lib/activity';
+import { durationChoices, formatUntil, getStatusUntil } from '../lib/statusTimer';
 
 interface UserProfilePopoutProps {
   user: User;
@@ -25,7 +26,8 @@ interface UserProfilePopoutProps {
   onOpenDm: () => void;
   onStartPrivateCall: () => void;
   /** só no próprio perfil: troca o status na hora (e o popout fecha) */
-  onSetStatus?: (st: PresenceStatus) => void;
+  /** until: até quando (null = até mudar) */
+  onSetStatus?: (st: PresenceStatus, until?: number | null) => void;
 }
 
 const SELF_STATUS: Array<{ value: PresenceStatus; label: string; hint: string; dot: string }> = [
@@ -50,6 +52,7 @@ export const UserProfilePopout: React.FC<UserProfilePopoutProps> = ({
 }) => {
   const cardRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: anchor.x, top: anchor.y });
+  const [durKey, setDurKey] = useState('never');
 
   const isSelf = user.id === selfUser.id;
   const bannerFullUrl = user.bannerUrl ? resolveMediaUrl(serverUrl, user.bannerUrl) : '';
@@ -142,6 +145,9 @@ export const UserProfilePopout: React.FC<UserProfilePopoutProps> = ({
               <div className="relative bg-[#232428] border border-[#35373c] rounded-lg px-3 py-1.5 shadow-lg text-xs text-white font-medium flex items-center gap-1.5">
                 {user.customStatusEmoji && <span className="shrink-0">{user.customStatusEmoji}</span>}
                 <span className="truncate">{user.customStatusText}</span>
+                {user.customStatusExpiresAt ? (
+                  <span className="shrink-0 text-[10px] font-normal text-[#949ba4]">{formatUntil(user.customStatusExpiresAt)}</span>
+                ) : null}
               </div>
             </div>
           )}
@@ -260,15 +266,34 @@ export const UserProfilePopout: React.FC<UserProfilePopoutProps> = ({
         {/* Bottom Action Buttons */}
         {isSelf && onSetStatus && (
           <div className="bg-[#1e1f22] rounded-lg border border-[#2b2d31] p-1" role="menu" aria-label="Status de disponibilidade">
+            {/* por quanto tempo vale o próximo status escolhido (Ausente/Ocupado/Invisível) */}
+            <div className="flex items-center gap-1 px-1.5 pt-1 pb-1.5 flex-wrap">
+              <span className="text-[10px] font-bold uppercase tracking-wide text-[#949ba4] mr-0.5">Por</span>
+              {durationChoices().map((c) => (
+                <button
+                  key={c.key}
+                  type="button"
+                  onClick={() => setDurKey(c.key)}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer transition ${
+                    durKey === c.key ? 'bg-[#5865f2] text-white' : 'bg-[#2b2d31] text-[#b5bac1] hover:text-white'
+                  }`}
+                >
+                  {c.label}
+                </button>
+              ))}
+            </div>
             {SELF_STATUS.map((st) => {
               const on = (user.statusType || 'online') === st.value;
+              const until = on && st.value !== 'online' ? getStatusUntil().status : null;
               return (
                 <button
                   key={st.value}
                   type="button"
                   role="menuitemradio"
                   aria-checked={on}
-                  onClick={() => onSetStatus(st.value)}
+                  onClick={() =>
+                    onSetStatus(st.value, st.value === 'online' ? null : durationChoices().find((c) => c.key === durKey)?.until ?? null)
+                  }
                   className={`w-full flex items-center gap-2.5 px-2 py-1.5 rounded text-left cursor-pointer transition ${
                     on ? 'bg-[#35373c]' : 'hover:bg-[#2b2d31]'
                   }`}
@@ -278,7 +303,7 @@ export const UserProfilePopout: React.FC<UserProfilePopoutProps> = ({
                     <span className="block text-xs font-semibold text-[#f2f3f5]">{st.label}</span>
                     {st.hint && <span className="block text-[10px] text-[#949ba4] truncate">{st.hint}</span>}
                   </span>
-                  {on && <span className="text-[10px] text-[#949ba4]">atual</span>}
+                  {on && <span className="text-[10px] text-[#949ba4] shrink-0">{until ? formatUntil(until) : 'atual'}</span>}
                 </button>
               );
             })}

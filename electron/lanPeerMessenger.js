@@ -12,6 +12,7 @@ const { Server } = require('socket.io');
 const { v4: uuidv4 } = require('uuid');
 const wbRoom = require('../server/wbRoom.cjs');
 const { createRecConsent } = require('../server/recConsent.cjs');
+const { createGames } = require('../server/gameRoom.cjs');
 
 const DEFAULT_PEER_DISCOVERY_PORT = 41235;
 const PROBE_MAGIC = 'PULSECORD_PEER_PROBE_V1';
@@ -1004,10 +1005,19 @@ class LanPeerMessenger {
       getChannelOf: (sid) => this.socketVoiceChannel.get(sid),
     });
 
+    // jogos da call: mesmas regras do servidor
+    const games = createGames({
+      io: this.io,
+      getRoom: (ch) => this.voiceRooms.get(ch),
+      getChannelOf: (sid) => this.socketVoiceChannel.get(sid),
+    });
+    this.games = games;
+
     const leaveCurrentVoice = (socket) => {
       const prevCh = this.socketVoiceChannel.get(socket.id);
       if (!prevCh) return;
       recConsent.onLeave(socket.id, prevCh);
+      games.onLeave(socket.id, prevCh);
       this.socketVoiceChannel.delete(socket.id);
       socket.leave(`voice:${prevCh}`);
       const room = this.voiceRooms.get(prevCh);
@@ -1090,6 +1100,7 @@ class LanPeerMessenger {
         this.socketVoiceChannel.set(socket.id, channelId);
         socket.join(`voice:${channelId}`);
         recConsent.onJoin(channelId, socket.id);
+        games.onJoin(channelId, socket.id);
 
         const existingPeers = Array.from(room.values()).filter((p) => p.socketId !== socket.id);
         socket.to(`voice:${channelId}`).emit('voice:peer-joined', { channelId, peer: participant, participant });
@@ -1108,6 +1119,15 @@ class LanPeerMessenger {
       });
 
       socket.on('voice:leave', () => leaveCurrentVoice(socket));
+      // "falando mutado": só o sinal (quem ligou a opção), no máximo 1 a cada 4 s
+      let lastMutedSpeakAt = 0;
+      socket.on('voice:muted-speaking', () => {
+        const ch = this.socketVoiceChannel.get(socket.id);
+        const p = ch && this.voiceRooms.get(ch)?.get(socket.id);
+        if (!p || !p.muted || Date.now() - lastMutedSpeakAt < 4000) return;
+        lastMutedSpeakAt = Date.now();
+        socket.to(`voice:${ch}`).emit('voice:muted-speaking', { socketId: socket.id, userId: p.userId });
+      });
       socket.on('voice:record-request', (_payload, cb) => recConsent.request(socket, cb));
       socket.on('voice:record-consent', (payload) => recConsent.consent(socket, payload));
 
@@ -1162,6 +1182,8 @@ class LanPeerMessenger {
           socket.to(`voice:${ch}`).emit('rtc:streams-meta', { fromSocketId: socket.id, meta: m, streamsMeta: m });
         }
       });
+
+      games.attach(socket);
 
       // Whiteboard & Trello inside Direct/Group P2P Calls
       wbRoom.attachWhiteboard(socket, {
@@ -1697,6 +1719,8 @@ class LanPeerMessenger {
     try { this.listenSocket?.close(); } catch {}
     this.probeSocket = null;
     this.listenSocket = null;
+    this.games?.stopAll();
+    this.games = null;
     if (this.io) {
       await new Promise((r) => this.io.close(() => r()));
       this.io = null;

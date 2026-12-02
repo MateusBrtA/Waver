@@ -122,6 +122,7 @@ import { PsdLayer, downloadBytes, encodeGif, writePsd } from '../lib/artExport';
 import { importBrushFiles } from '../lib/brushImport';
 import { BUILTIN_BRUSHES } from '../lib/builtinBrushes';
 import { buildSvg } from '../lib/svgExport';
+import { useDismiss } from '../lib/useDismiss';
 
 type Tool = WhiteboardTool | 'hand';
 type HandleId = { hx: -1 | 0 | 1; hy: -1 | 0 | 1 } | 'rot';
@@ -567,6 +568,7 @@ export const WhiteboardPanel: React.FC<WhiteboardPanelProps> = ({ socket, channe
     });
   }, []);
   const [onionMenu, setOnionMenu] = useState(false);
+  useDismiss(onionMenu, () => setOnionMenu(false), [], { scope: 'onion-menu' });
   const onionTintsRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const [exporting, setExporting] = useState<string | null>(null);
   // pincel importado em uso
@@ -5033,7 +5035,7 @@ export const WhiteboardPanel: React.FC<WhiteboardPanelProps> = ({ socket, channe
                       <input type="checkbox" checked={onion} onChange={(e) => setOnion(e.target.checked)} className="accent-[var(--ps-accent)]" />
                       Papel de cebola
                     </label>
-                    <div className="relative">
+                    <div className="relative" data-dismiss-scope="onion-menu">
                       <button
                         type="button"
                         className={`${iconBtn} ${onionMenu ? '!text-white bg-[var(--ps-active)]' : ''}`}

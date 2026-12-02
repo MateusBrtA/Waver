@@ -35,6 +35,7 @@ export type PermissionKey =
   | 'attachFiles'
   | 'embedLinks'
   | 'pinMessages'
+  | 'mentionEveryone'
   | 'manageMessages'
   | 'connectVoice'
   | 'speakVoice'
@@ -143,6 +144,9 @@ export interface User {
   statusType?: PresenceStatus;
   customStatusEmoji?: string;
   customStatusText?: string;
+  /** até quando o status (Ausente/Ocupado/Invisível) e o balão valem */
+  statusExpiresAt?: number | null;
+  customStatusExpiresAt?: number | null;
   role: 'host' | 'member';
   roleIds?: string[];
   badges?: string[];
@@ -492,6 +496,8 @@ export interface ChatMessage {
     authorName: string;
     snippet: string;
   } | null;
+  /** editada (quando) */
+  editedAt?: number | null;
   pinned?: boolean;
   pinnedAt?: number | null;
   pinnedBy?: string | null;
@@ -504,6 +510,10 @@ export interface ChatMessage {
   threadParentId?: string;
   /** só nos resultados de busca */
   channelName?: string;
+  /** ids das pessoas marcadas com @ (o servidor confere) */
+  mentions?: string[];
+  /** @everyone / @here de quem tem permissão: avisa todo mundo do canal */
+  mentionEveryone?: boolean;
   createdAt: number;
 }
 
@@ -616,6 +626,8 @@ export interface ScreenShareConfig {
   maxBitrateMbps: number;
   contentMode: 'motion' | 'detail';
   shareAudio: boolean;
+  /** no PC: 'app' = só o som do app da janela escolhida; 'system' (padrão) = PC inteiro sem as vozes da call */
+  audioScope?: 'system' | 'app';
   lowLatencyGaming?: boolean;
 }
 
@@ -848,6 +860,8 @@ export interface AudioSettings {
   vadAuto: boolean;
   vadThreshold: number; // 0 to 100
   pttKey: string; // KeyboardEvent.code e.g. 'KeyV', 'CapsLock', 'Backquote'
+  /** avisar quem está na call quando eu falo com o microfone mutado (só um sinal, nenhum áudio) */
+  shareMutedSpeaking?: boolean;
   inputVolume: number; // 0 to 2 (0% - 200%)
   outputVolume: number; // 0 to 2 (0% - 200%)
   echoCancellation: boolean;
@@ -961,7 +975,9 @@ export interface ElectronAPI {
   getDesktopSources: () => Promise<DesktopSourceItem[]>;
   prepareScreenCapture: (opts: { sourceId: string; shareAudio: boolean; useProcessLoopback?: boolean }) => Promise<boolean>;
   // Zero-Echo WASAPI Process Loopback
-  startProcessLoopback: () => Promise<{ ok: boolean; sampleRate?: number; channels?: number; error?: string }>;
+  startProcessLoopback: (opts?: {
+    windowSourceId?: string;
+  }) => Promise<{ ok: boolean; sampleRate?: number; channels?: number; error?: string; scope?: 'app' | 'system' }>;
   stopProcessLoopback: () => Promise<boolean>;
   onLoopbackPcm: (cb: (chunk: Uint8Array) => void) => () => void;
   // In-App Auto-Updater
@@ -1107,4 +1123,20 @@ declare global {
   interface Window {
     electronAPI?: ElectronAPI;
   }
+}
+
+/** uma mensagem que marcou você (caixa de menções) */
+export interface MentionItem {
+  id: string;
+  channelId: string;
+  channelName: string;
+  threadParentId: string | null;
+  authorId: string;
+  authorName: string;
+  authorAvatar: string | null;
+  authorColor: string;
+  content: string;
+  mentions?: string[];
+  mentionEveryone?: boolean;
+  createdAt: number;
 }

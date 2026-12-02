@@ -24,6 +24,7 @@ export const ALL_PERMISSION_KEYS = [
   'attachFiles',
   'embedLinks',
   'pinMessages',
+  'mentionEveryone',
   'manageMessages',
   'connectVoice',
   'speakVoice',
@@ -46,6 +47,8 @@ export const DEFAULT_EVERYONE_PERMISSIONS = {
   attachFiles: true,
   embedLinks: true,
   pinMessages: true,
+  // @everyone / @here avisa todo mundo do canal (o dono pode tirar de um cargo nas permissões)
+  mentionEveryone: true,
   connectVoice: true,
   speakVoice: true,
   streamVideo: true,

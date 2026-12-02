@@ -38,7 +38,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getDesktopSources: () => ipcRenderer.invoke('desktop:get-sources'),
   prepareScreenCapture: (opts) => ipcRenderer.invoke('desktop:prepare-screen-capture', opts),
   // Zero-Echo Process-Excluded WASAPI Loopback
-  startProcessLoopback: () => ipcRenderer.invoke('loopback:start'),
+  startProcessLoopback: (opts) => ipcRenderer.invoke('loopback:start', opts && typeof opts === 'object' ? { windowSourceId: String(opts.windowSourceId || '') } : undefined),
   stopProcessLoopback: () => ipcRenderer.invoke('loopback:stop'),
   onLoopbackPcm: (cb) => {
     const listener = (_e, chunk) => cb(chunk);

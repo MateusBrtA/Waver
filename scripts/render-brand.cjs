@@ -11,13 +11,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
+// pasta de dados própria e descartável (nunca a do app de verdade)
+app.setPath('userData', path.join(require('node:os').tmpdir(), 'waver-render-brand'));
 const brand = (f) => fs.readFileSync(path.join(root, 'brand', f), 'utf8');
 const ICON = brand('waver-icon.svg');
 const SMALL = brand('waver-icon-small.svg');
 const MASCOT = brand('waver-mascot.svg');
 
-// desenha o SVG num canvas do tamanho pedido e, se houver, o selo de chamada (linha de som) no canto
-function pageDraw(svg, size, badge) {
+// desenha o SVG num canvas do tamanho pedido e, se houver, o selo de chamada (linha de som) no canto.
+// raw: devolve os pixels RGBA (sem pré-multiplicar) em vez do PNG
+function pageDraw(svg, size, badge, raw) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.src = 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(svg)));
@@ -60,13 +63,49 @@ function pageDraw(svg, size, badge) {
           bx += bw + gap;
         }
       }
+      if (raw) {
+        const px = g.getImageData(0, 0, size, size).data;
+        let bin = '';
+        for (let i = 0; i < px.length; i += 8192) bin += String.fromCharCode.apply(null, px.subarray(i, i + 8192));
+        resolve(btoa(bin));
+        return;
+      }
       resolve(c.toDataURL('image/png').split(',')[1]);
     }, () => reject(new Error('svg inválido')));
   });
 }
 
+// imagem de ícone no formato clássico (bitmap de 32 bits com alfa + máscara): é o que todas as partes do Windows
+// leem nos tamanhos pequenos (PNG dentro do .ico só é garantido no de 256 px; nos outros, alguns lugares mostravam
+// o ícone em branco)
+function rgbaToDib(rgba, size) {
+  const rowMask = Math.ceil(size / 32) * 4;
+  const head = Buffer.alloc(40);
+  head.writeUInt32LE(40, 0);
+  head.writeInt32LE(size, 4);
+  head.writeInt32LE(size * 2, 8); // cor + máscara
+  head.writeUInt16LE(1, 12);
+  head.writeUInt16LE(32, 14);
+  head.writeUInt32LE(size * size * 4 + rowMask * size, 20);
+  const color = Buffer.alloc(size * size * 4);
+  const mask = Buffer.alloc(rowMask * size);
+  for (let y = 0; y < size; y++) {
+    const dstRow = size - 1 - y; // de baixo para cima
+    for (let x = 0; x < size; x++) {
+      const si = (y * size + x) * 4;
+      const di = (dstRow * size + x) * 4;
+      color[di] = rgba[si + 2];
+      color[di + 1] = rgba[si + 1];
+      color[di + 2] = rgba[si];
+      color[di + 3] = rgba[si + 3];
+      if (rgba[si + 3] === 0) mask[dstRow * rowMask + (x >> 3)] |= 0x80 >> (x & 7);
+    }
+  }
+  return Buffer.concat([head, color, mask]);
+}
+
 function buildIco(entries) {
-  // ICO com imagens PNG dentro (aceito pelo Windows Vista+ e pelo electron-builder)
+  // pequenos em bitmap clássico, 256 px em PNG (aceito pelo Windows Vista+ e pelo electron-builder)
   const header = Buffer.alloc(6 + 16 * entries.length);
   header.writeUInt16LE(0, 0);
   header.writeUInt16LE(1, 2);
@@ -92,12 +131,18 @@ app.whenReady().then(async () => {
   try {
     const win = new BrowserWindow({ show: false, width: 800, height: 600, webPreferences: { offscreen: true } });
     await win.loadURL('data:text/html,<meta charset=utf-8><body></body>');
-    const draw = async (svg, size, badge = null) =>
-      Buffer.from(await win.webContents.executeJavaScript(`(${pageDraw.toString()})(${JSON.stringify(svg)}, ${size}, ${JSON.stringify(badge)})`), 'base64');
+    const draw = async (svg, size, badge = null, raw = false) =>
+      Buffer.from(
+        await win.webContents.executeJavaScript(`(${pageDraw.toString()})(${JSON.stringify(svg)}, ${size}, ${JSON.stringify(badge)}, ${raw})`),
+        'base64'
+      );
 
     // ícone do app
     const entries = [];
-    for (const size of [16, 20, 24, 32, 40, 48, 64, 128, 256]) entries.push({ size, png: await draw(size <= 40 ? SMALL : ICON, size) });
+    for (const size of [16, 20, 24, 32, 40, 48, 64, 128, 256]) {
+      const svg = size <= 40 ? SMALL : ICON;
+      entries.push({ size, png: size >= 256 ? await draw(svg, size) : rgbaToDib(await draw(svg, size, null, true), size) });
+    }
     fs.writeFileSync(path.join(root, 'electron', 'icon.ico'), buildIco(entries));
     fs.writeFileSync(path.join(root, 'electron', 'icon.png'), await draw(ICON, 512));
     fs.writeFileSync(path.join(root, 'brand', 'waver-mascot.png'), await draw(MASCOT, 512));

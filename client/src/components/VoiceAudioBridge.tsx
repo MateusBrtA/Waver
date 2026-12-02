@@ -139,6 +139,8 @@ interface VoiceAudioBridgeProps {
   /** transmissões de que eu saí: o áudio da tela delas também para */
   notWatching?: string[];
   streamAudioVolume: number;
+  /** volume da tela de cada pessoa (por usuário) */
+  streamVolumes?: Record<string, number>;
   deafened: boolean;
   outputDeviceId: string;
 }
@@ -152,6 +154,7 @@ export const VoiceAudioBridge: React.FC<VoiceAudioBridgeProps> = ({
   blockedUserIds,
   notWatching = [],
   streamAudioVolume,
+  streamVolumes = {},
   deafened,
   outputDeviceId,
 }) => {
@@ -174,7 +177,7 @@ export const VoiceAudioBridge: React.FC<VoiceAudioBridgeProps> = ({
             />
             <PeerStreamAudio
               stream={notWatching.includes(peer.socketId) ? null : peer.screenAudioStream}
-              volume={isSilenced ? 0 : streamAudioVolume * masterOutputVolume}
+              volume={isSilenced ? 0 : (streamVolumes[uid] ?? streamAudioVolume) * masterOutputVolume}
               deafened={deafened || isSilenced}
               outputDeviceId={outputDeviceId}
             />

@@ -15,6 +15,7 @@ export type UiToneType =
   | 'muted_speaking_warning'
   | 'message'
   | 'message_dm'
+  | 'mention'
   | 'recording_on'
   | 'recording_off';
 
@@ -298,7 +299,7 @@ export class AudioEngine {
    */
   playUiTone(type: UiToneType) {
     // Allow user to always hear deafen toggle, mute feedback, leave, and muted-speaking alert!
-    if (this.deafened && (type === 'join' || type === 'message' || type === 'message_dm')) return;
+    if (this.deafened && (type === 'join' || type === 'message' || type === 'message_dm' || type === 'mention')) return;
     try {
       if (!this.uiCtx || this.uiCtx.state === 'closed') this.uiCtx = new AudioContext();
       const ctx = this.uiCtx;
@@ -370,6 +371,12 @@ export class AudioEngine {
           playNote(783.99, 783.99, 0, 0.08, 0.07);
           playNote(1046.5, 1046.5, 0.07, 0.08, 0.07);
           playNote(1318.51, 1318.51, 0.14, 0.16, 0.065);
+          break;
+        case 'mention':
+          // marcaram você: duas notas subindo, um pouco mais forte que a de mensagem
+          playNote(987.77, 987.77, 0, 0.07, 0.085);
+          playNote(1318.51, 1318.51, 0.06, 0.07, 0.085);
+          playNote(1567.98, 1567.98, 0.12, 0.2, 0.075);
           break;
         case 'recording_on':
           // alerta de gravação: dois bipes agudos + nota longa

@@ -19,7 +19,8 @@ class ProcessLoopbackCapture {
     this.pendingBuf = Buffer.alloc(0);
   }
 
-  start(onPcmChunk) {
+  /** opts.includeWindow: HWND da janela compartilhada -> só o som daquele app (sem: PC inteiro menos o Waver) */
+  start(onPcmChunk, opts = {}) {
     this.stop();
     if (process.platform !== 'win32') {
       return Promise.resolve({ ok: false, error: 'WASAPI loopback disponível apenas no Windows.' });
@@ -34,7 +35,10 @@ class ProcessLoopbackCapture {
       let errBuf = '';
       this.pendingBuf = Buffer.alloc(0);
 
-      const child = spawn(bin, [String(process.pid)], {
+      const includeWindow = /^\d{1,20}$/.test(String(opts.includeWindow || '')) ? String(opts.includeWindow) : '';
+      const args = includeWindow ? ['--include-window', includeWindow] : [String(process.pid)];
+      const scope = includeWindow ? 'app' : 'system';
+      const child = spawn(bin, args, {
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -52,14 +56,16 @@ class ProcessLoopbackCapture {
         resolve(res);
       };
 
+      // o helper espera até 4 s pela ativação do áudio do Windows (mais a partida do .exe, que o antivírus pode
+      // segurar): desistir antes disso fazia o app cair no áudio do sistema inteiro, com as vozes da chamada
       const timer = setTimeout(() => {
         finish({ ok: false, error: 'Timeout iniciando captura loopback WASAPI.' });
-      }, 2800);
+      }, 9000);
 
       child.stderr.on('data', (chunk) => {
         errBuf += chunk.toString('utf8');
         if (!settled && errBuf.includes('READY')) {
-          finish({ ok: true, sampleRate: 48000, channels: 2 });
+          finish({ ok: true, sampleRate: 48000, channels: 2, scope });
         } else if (!settled && errBuf.includes('ERR:')) {
           finish({ ok: false, error: errBuf.trim() });
         }

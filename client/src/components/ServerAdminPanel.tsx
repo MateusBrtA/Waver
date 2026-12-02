@@ -47,6 +47,7 @@ import {
   User,
 } from '../types';
 import { EmojiPickerPopover } from './EmojiPicker';
+import { useDismiss } from '../lib/useDismiss';
 
 interface ServerAdminPanelProps {
   section: 'server' | 'roles' | 'members' | 'audit' | 'bans';
@@ -406,6 +407,7 @@ export const ServerAdminPanel: React.FC<ServerAdminPanelProps> = ({
   // ================= MEMBERS / AUDIT / BANS STATE =================
   const [memberSearch, setMemberSearch] = useState('');
   const [roleDropdownForUser, setRoleDropdownForUser] = useState<string | null>(null);
+  useDismiss(Boolean(roleDropdownForUser), () => setRoleDropdownForUser(null), [], { scope: 'role-dropdown' });
   const [auditEntries, setAuditEntries] = useState<AuditLogEntry[]>([]);
   const [auditTypeFilter, setAuditTypeFilter] = useState<string>('');
   const [auditQuery, setAuditQuery] = useState('');
@@ -1530,7 +1532,7 @@ A conta perde a chave de login deste servidor e é desconectada. A próxima pess
                   ))}
 
                   {permissions.manageRoles && (
-                    <div className="relative">
+                    <div className="relative" data-dismiss-scope="role-dropdown">
                       <button
                         type="button"
                         onClick={() => setRoleDropdownForUser(roleDropdownForUser === m.id ? null : m.id)}

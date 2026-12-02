@@ -27,10 +27,10 @@ As chamadas de voz e vídeo vão direto entre os participantes (WebRTC). Em cham
 
 ## Recursos
 
-- **Chat:** canais de texto, mensagens diretas e grupos, respostas, reações, enquetes, tópicos, busca, fixar mensagens, anexos, GIFs (KLIPY ou GIPHY) e seletor completo de emojis.
+- **Chat:** canais de texto, mensagens diretas e grupos, respostas, reações, enquetes, tópicos, busca, fixar mensagens, anexos, GIFs (KLIPY ou GIPHY), seletor completo de emojis, menções com caixa de entrada, edição de mensagens e lembretes.
 - **Voz e vídeo:** chamadas com supressão de ruído, volume por pessoa, câmera e **transmissão de tela até 4K e 120 fps** com o áudio do PC.
 - **Chamadas grandes:** SFU opcional (mediasoup) que entra sozinho quando a chamada passa de algumas pessoas.
-- **Juntos na chamada:** tocador de músicas e de vídeos sincronizado (YouTube, SoundCloud e outros), soundboard e whiteboard colaborativo (camadas, pincéis, animação).
+- **Juntos na chamada:** tocador de músicas e de vídeos sincronizado (YouTube, SoundCloud e outros), soundboard, whiteboard colaborativo (camadas, pincéis, animação) e **jogos da call** (desenhe e adivinhe, quiz, impostor, Stop, jogo da velha, quatro em linha, dados e roleta).
 - **Controle remoto:** quem transmite a tela pode liberar mouse, teclado e um controle de Xbox virtual para os outros.
 - **Gravação com permissão:** gravar a chamada pede autorização de todos; quem entra numa chamada sendo gravada é avisado antes.
 - **Status:** Disponível, Ausente (automático após 10 min parado), Ocupado (sem sons de mensagem) e Invisível.
@@ -144,6 +144,10 @@ journalctl -u pulsecord -f     # logs ao vivo
 - **Blocos de código** com detecção da linguagem.
 - **GIFs** pelo KLIPY ou GIPHY (com a chave do dono do servidor) mais os GIFs enviados pelo próprio grupo, e favoritos.
 - **Mensagens diretas e grupos** com ícone e nome próprios.
+- **Menções:** `@nome`, `@everyone` e `@here` com sugestões enquanto você digita (as duas últimas dependem de permissão). Quem foi marcado vê o destaque, ouve um som e recebe um aviso.
+- **Caixa de entrada:** as menções a você no servidor aberto e os seus lembretes; nos ícones dos outros servidores salvos, quantas menções esperam por você lá.
+- **Editar mensagens:** pelo lápis da mensagem ou com ↑ na caixa vazia (edita a sua última). Vale em canais, DMs e grupos; aparece "(editado)".
+- **Lembretes:** "me lembre disso" numa mensagem (em 20 min, 1 h, 3 h, hoje às 20h ou amanhã às 9h). Ficam neste PC, valem para qualquer servidor e, se o app estava fechado na hora, avisam assim que ele abrir.
 - **Mensagens novas:** uma bolinha branca à direita do canal e no canto do ícone do servidor (também dos outros servidores salvos) mostra onde chegou mensagem que você ainda não viu. Dentro do chat, se você subiu ou chegou mensagem lá embaixo, uma seta leva de volta ao fim.
 - **Rolagem:** o chat abre sempre no fim (mesmo com o app abrindo minimizado ou imagens ainda carregando) e, ao trocar de conversa e voltar, continua onde você parou.
 - **Mensagens salvas no PC:** as últimas 150 de cada canal ficam guardadas comprimidas e criptografadas (AES-256-GCM, chave protegida pelo Windows), separadas por servidor e conta. O canal abre na hora e o servidor atualiza em seguida. Sair da conta não apaga: ao entrar de novo, as conversas voltam.
@@ -152,7 +156,10 @@ journalctl -u pulsecord -f     # logs ao vivo
 
 - **Microfone:** detecção de voz ou **aperte para falar** (tecla configurável), supressão de ruído, cancelamento de eco e ganho automático. No perfil **Estúdio** tudo isso desliga para um som fiel.
 - **Qualidade do áudio:** Opus a 128 kbps (160 kbps no perfil Estúdio); o áudio do PC na transmissão de tela vai a 192 kbps.
-- **Volume por pessoa**, silenciar e ensurdecer, aviso quando você fala com o microfone desligado e indicador de quem está falando.
+- **Volume por pessoa** e **volume de cada transmissão** (separado da voz de quem transmite), silenciar e ensurdecer, aviso quando você fala com o microfone desligado e indicador de quem está falando.
+- **Modo de voz por canal:** clique com o botão direito num canal de voz para usar aperte para falar (ou detecção de voz) só nele, sem mudar o resto.
+- **"Falando mutado" para os outros** (opcional, desligado por padrão): avisa a chamada quando você fala com o microfone desligado, para alguém te lembrar.
+- **Áudio só do app:** ao transmitir uma janela, dá para mandar só o som daquele programa em vez do som do PC inteiro. Se o Windows não permitir, volta para o som do PC e avisa.
 - **Câmera** e **transmissão de tela** de uma janela ou da tela inteira, com o áudio do PC:
 
   | Ajuste | Opções |
@@ -182,12 +189,20 @@ journalctl -u pulsecord -f     # logs ao vivo
   - **Animação** quadro a quadro com papel vegetal (onion skin).
   - Exporta em PNG, SVG, PSD com camadas, GIF animado, vídeo WebM e PSD com um quadro por camada.
   - Cada sala tem o próprio quadro: quem não está na chamada não vê nem desenha.
+- **Jogos da call** (botão de controle na chamada; quem está na chamada vê o convite e entra):
+  - **Desenhe e adivinhe:** um desenha, os outros chutam no chat. Vale acertar sem acento, o "quase!" só aparece para quem chutou, as letras vão aparecendo com o tempo e dá para usar palavras do próprio grupo.
+  - **Quiz relâmpago:** perguntas com tempo, pontos por velocidade e sequência, e perguntas do grupo.
+  - **Impostor da palavra:** todos sabem a palavra menos um; dicas na voz, votação e a chance de o impostor chutar a palavra.
+  - **Stop:** letra sorteada, categorias à escolha e conferência com votação das respostas inventadas (única vale 10, repetida 5).
+  - **Jogo da velha** e **Quatro em linha** com revanche, e **Dados e roleta** para sorteios que todo mundo vê.
+  - O servidor é quem conduz a partida (ninguém vê a resposta dos outros pelo app), e quem cai e volta no meio mantém os pontos. Funciona também nas chamadas diretas da rede local.
 - **Controle remoto:** quem transmite a tela pode liberar mouse, teclado e um controle de Xbox virtual (ViGEmBus) para outra pessoa, escolhendo o que vale. Os comandos vão por um canal direto (WebRTC) de baixa latência, e a permissão pode ser retirada a qualquer momento.
 
 ### Perfil e status
 
 - Avatar, capa, fundo do perfil, cor de destaque, efeitos de perfil e temas do app.
 - **Status:** Disponível, Ausente (automático depois de 10 minutos parado), Ocupado (sem sons de mensagem) e Invisível (os outros te veem offline). A atividade (o jogo aberto) aparece para os outros, menos no modo Invisível.
+- **Status com prazo:** "Ocupado por 1 hora", status personalizado até amanhã etc. Ao vencer, volta sozinho (o servidor limpa mesmo com o app fechado).
 
 ### Rede local sem servidor
 

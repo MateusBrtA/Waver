@@ -63,6 +63,7 @@ import {
 import { isSpeaking, subscribeAnySpeaking, useIsSpeaking } from '../lib/speakingStore';
 import { StageGrid } from './StageGrid';
 import { PATH_LABEL } from '../lib/icePath';
+import { useDismiss } from '../lib/useDismiss';
 
 const PATH_HINT: Record<'lan' | 'direct' | 'vpn' | 'relay', string> = {
   lan: 'Mesma rede: o caminho mais curto possível.',
@@ -77,9 +78,11 @@ import { VideoPlayerPanel } from './VideoPlayerPanel';
 import { PanelResizer, usePersistentWidth } from './PanelResizer';
 import { CaptionTrack, expectedVideoPosition, YouTubeSyncPlayer } from './YouTubeSyncPlayer';
 import { LazyBoundary } from './LazyBoundary';
+import { GAME_INFO, useGameRoom } from '../lib/games';
 
 // o quadro (e o motor de desenho) só carrega quando alguém abre
 const WhiteboardPanel = React.lazy(() => import('./WhiteboardPanel').then((m) => ({ default: m.WhiteboardPanel })));
+const GamesPanel = React.lazy(() => import('./games/GamesPanel'));
 
 const VideoView: React.FC<{
   stream: MediaStream;
@@ -211,7 +214,13 @@ interface VoiceStageProps {
   peerVolumes: Record<string, number>;
   streamAudioVolume: number;
   onPeerVolumeChange: (socketId: string, volume: number) => void;
-  onStreamAudioVolumeChange: (volume: number) => void;
+  /** userId: volume só da tela dessa pessoa */
+  onStreamAudioVolumeChange: (volume: number, userId?: string) => void;
+  streamVolumes?: Record<string, number>;
+  /** o servidor (ou a call direta) tem os jogos da call */
+  gamesEnabled?: boolean;
+  /** quem está falando com o microfone mutado agora (socketId -> até quando mostrar) */
+  mutedSpeakingPeers?: Record<string, number>;
   clockOffsetMs?: number;
   // Parsec / Remote Control (mouse, keyboard & Xbox gamepad permissions)
   rcControllingPeer: { socketId: string; name: string; permissions?: RcPermissions } | null;
@@ -321,6 +330,9 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
   streamAudioVolume,
   onPeerVolumeChange,
   onStreamAudioVolumeChange,
+  streamVolumes = {},
+  gamesEnabled = false,
+  mutedSpeakingPeers = {},
   clockOffsetMs = 0,
   rcControllingPeer,
   rcControlledByPeer,
@@ -403,6 +415,18 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
     setStageHeight(Math.round(Math.max(200, Math.min(px, box - 32 - 130))));
   }, []);
   const [showWhiteboard, setShowWhiteboard] = useState(false);
+  // jogos da call: o estado chega mesmo com o painel fechado (para o convite aparecer)
+  const gameRoom = useGameRoom(socket, gamesEnabled);
+  const [showGames, setShowGames] = useState(false);
+  const [dismissedGameId, setDismissedGameId] = useState('');
+  const gameSt = gameRoom.state;
+  const inGame = Boolean(gameSt?.players.some((p) => p.sid === selfSocketId));
+  const gameRunning = Boolean(gameSt && gameSt.phase !== 'lobby' && gameSt.phase !== 'over');
+  const toggleGames = () =>
+    setShowGames((v) => {
+      if (!v) setShowWhiteboard(false);
+      return !v;
+    });
 
   const canSpeak = isPrivateCall ? true : permissions?.speakVoice !== false;
   const canStream = isPrivateCall ? true : permissions?.streamVideo !== false;
@@ -434,6 +458,10 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
   });
   const [captionTracks, setCaptionTracks] = useState<CaptionTrack[]>([]);
   const [videoMenu, setVideoMenu] = useState<null | 'speed' | 'captions'>(null);
+  // clicar fora (ou Esc) fecha as mini abas da chamada
+  useDismiss(Boolean(volumePopoverId), () => setVolumePopoverId(null), [], { scope: 'peer-volume' });
+  useDismiss(showInviteRcMenu, () => setShowInviteRcMenu(false), [], { scope: 'rc-invite' });
+  useDismiss(Boolean(videoMenu), () => setVideoMenu(null), [], { scope: 'video-menu' });
   const [pointerLocked, setPointerLocked] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
   const [drawerWidth, setDrawerWidth] = usePersistentWidth('pc.voiceDrawerWidth', 340, 280, 560);
@@ -625,6 +653,7 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
     const list: Array<{
       key: string;
       socketId: string;
+      userId: string;
       ownerName: string;
       isSelf: boolean;
       label: string;
@@ -639,6 +668,7 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
       list.push({
         key: `screen:${selfSocketId}`,
         socketId: selfSocketId,
+        userId: user.id,
         ownerName: `${user.displayName} (você)`,
         isSelf: true,
         label: localScreenLabel || 'Sua Tela',
@@ -657,6 +687,7 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
           watching: !notWatching.includes(p.socketId),
           key: `screen:${p.socketId}`,
           socketId: p.socketId,
+          userId: p.userId,
           ownerName: p.displayName,
           isSelf: false,
           label: p.screenLabel || 'Tela Compartilhada',
@@ -667,7 +698,7 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
       }
     }
     return list;
-  }, [localScreenStream, localScreenLabel, localScreenStats, participants, remotePeers, selfSocketId, user.displayName, notWatching]);
+  }, [localScreenStream, localScreenLabel, localScreenStats, participants, remotePeers, selfSocketId, user.displayName, user.id, notWatching]);
 
   const watchedStreams = useMemo(() => activeStreams.filter((s) => s.watching), [activeStreams]);
   // quadros do palco (vídeo sincronizado + telas que estou assistindo), na ordem da grade
@@ -1164,7 +1195,7 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
           className="absolute bottom-3 right-3 flex items-center gap-2 bg-black/80 px-3 py-2 rounded-lg border border-white/10 opacity-95 sm:opacity-0 sm:group-hover:opacity-100 transition max-w-[calc(100%-5rem)] flex-wrap justify-end"
         >
           {st.isSelf ? (
-            <div className="relative">
+            <div className="relative" data-dismiss-scope="rc-invite">
               <button
                 type="button"
                 onClick={() => setShowInviteRcMenu((v) => !v)}
@@ -1222,17 +1253,24 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
           )}
 
           {!st.isSelf && st.hasAudio && (
-            <div className="flex items-center gap-2 px-2 border-l border-r border-white/15">
+            // volume só do som desta tela (a voz da pessoa continua no volume dela)
+            <div
+              className="flex items-center gap-2 px-2 border-l border-r border-white/15"
+              title={`Volume do som da tela de ${st.ownerName} (a voz fica separada)`}
+            >
               <Volume2 className="w-4 h-4 text-[#23a55a]" />
               <input
                 type="range"
                 min={0}
                 max={1.5}
                 step={0.05}
-                value={streamAudioVolume}
-                onChange={(e) => onStreamAudioVolumeChange(Number(e.target.value))}
+                value={streamVolumes[st.userId] ?? streamAudioVolume}
+                onChange={(e) => onStreamAudioVolumeChange(Number(e.target.value), st.userId)}
                 className="w-20 accent-[#23a55a] cursor-pointer"
               />
+              <span className="text-[10px] tabular-nums text-[#b5bac1] w-7">
+                {Math.round((streamVolumes[st.userId] ?? streamAudioVolume) * 100)}%
+              </span>
             </div>
           )}
 
@@ -1300,7 +1338,9 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
               : 'w-52 shrink-0 h-full'
             : variant === 'focus'
             ? 'w-full h-full'
-            : 'min-h-[200px] aspect-video max-h-[60vh]'
+            : // grade: a largura vem da coluna e a altura da proporção 16:9 (uma altura mínima fixa forçava o card a
+              // ficar mais largo que a coluna, e os cards se sobrepunham com a janela estreita)
+              'w-full min-w-0 aspect-video max-h-[60vh]'
         } ${
           isSoundboardActive
             ? 'border-[#f0b232]'
@@ -1397,6 +1437,14 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
               </span>
             )}
             {p.handRaised && <span title="Levantou a mão">✋</span>}
+            {!isSelf && p.muted && (mutedSpeakingPeers[p.socketId] || 0) > Date.now() && (
+              <span
+                className="text-[9px] font-bold bg-[#f0b232] text-black px-1.5 py-0.5 rounded animate-pulse"
+                title="Está falando, mas com o microfone mutado"
+              >
+                FALANDO MUTADO
+              </span>
+            )}
             {p.stageRole === 'audience' && (
               <span className="text-[9px] font-bold bg-[#4e5058] text-white px-1.5 py-0.5 rounded">PLATEIA</span>
             )}
@@ -1416,6 +1464,7 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
             {!isSelf && (
               <button
                 type="button"
+                data-dismiss-scope="peer-volume"
                 onClick={(e) => {
                   e.stopPropagation();
                   setVolumePopoverId((cur) => (cur === p.socketId ? null : p.socketId));
@@ -1431,6 +1480,7 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
 
         {!isSelf && volumePopoverId === p.socketId && (
           <div
+            data-dismiss-scope="peer-volume"
             onClick={(e) => e.stopPropagation()}
             className="absolute inset-x-2 top-2 z-20 bg-[#2b2d31]/95 border border-[#4e5058] rounded-lg p-2.5 shadow-xl space-y-1.5"
           >
@@ -1575,6 +1625,20 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
               <Palette className="w-3.5 h-3.5" />
               <span className="hidden @4xl:inline">Whiteboard</span>
             </button>
+            {gamesEnabled && (
+              <button
+                type="button"
+                onClick={toggleGames}
+                className={`relative px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                  showGames ? 'bg-[#404249] text-white' : 'text-[#b5bac1] hover:bg-[#35373c] hover:text-[#dbdee1]'
+                }`}
+                title="Jogos da call"
+              >
+                <Gamepad2 className="w-3.5 h-3.5" />
+                <span className="hidden @4xl:inline">Jogos</span>
+                {gameSt && !showGames && <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-[#23a55a]" />}
+              </button>
+            )}
             <button
               type="button"
               onClick={onOpenChat}
@@ -1863,6 +1927,59 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
 
         {/* Main Video / Screen / Watch-Party / Whiteboard Stage */}
         <div ref={stageScrollRef} className="flex-1 flex flex-col p-4 gap-3 overflow-y-auto min-h-0">
+          {gamesEnabled && gameSt && !showGames && dismissedGameId !== gameSt.id && (gameSt.phase === 'lobby' || inGame || (gameRunning && gameSt.lateJoin)) && (
+            // convite: alguém abriu um jogo (ou você fechou o painel no meio da partida)
+            <div
+              className="shrink-0 flex items-center gap-3 px-3 py-2 rounded-xl border border-white/10 shadow-lg"
+              style={{ background: `linear-gradient(90deg, ${GAME_INFO[gameSt.type].from}33, ${GAME_INFO[gameSt.type].to}22)` }}
+            >
+              <Gamepad2 className="w-4 h-4 text-white shrink-0" />
+              <div className="text-xs text-[#dbdee1] flex-1 min-w-0 truncate">
+                {inGame ? (
+                  <>
+                    Você está jogando <b className="text-white">{GAME_INFO[gameSt.type].label}</b>
+                  </>
+                ) : (
+                  <>
+                    <b className="text-white">{gameSt.players.find((p) => p.sid === gameSt.hostSid)?.name || 'Alguém'}</b> abriu{' '}
+                    <b className="text-white">{GAME_INFO[gameSt.type].label}</b> ({gameSt.players.length} {gameSt.players.length === 1 ? 'jogador' : 'jogadores'})
+                  </>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowGames(true);
+                  setShowWhiteboard(false);
+                }}
+                className="px-3 py-1 rounded-lg bg-white text-[#111214] text-xs font-bold cursor-pointer hover:bg-[#dbdee1] shrink-0"
+              >
+                {inGame ? 'Voltar ao jogo' : 'Ver e jogar'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedGameId(gameSt.id)}
+                className="text-[#b5bac1] hover:text-white text-xs cursor-pointer shrink-0"
+                title="Esconder"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+          {showGames && gamesEnabled && !backgrounded && (
+            socket ? (
+              <div className="shrink-0 h-full min-h-[480px] flex flex-col">
+                <LazyBoundary
+                  label="os jogos"
+                  fallback={<div className="flex-1 grid place-items-center text-xs text-[#949ba4]">Carregando os jogos…</div>}
+                >
+                  <GamesPanel room={gameRoom} selfSid={selfSocketId} deafened={deafened} onClose={() => setShowGames(false)} />
+                </LazyBoundary>
+              </div>
+            ) : (
+              <div className="p-4 rounded-lg bg-[#2b2d31] border border-white/10 text-xs text-[#949ba4]">Aguardando conexão com a sala para abrir os jogos.</div>
+            )
+          )}
           {showWhiteboard && !backgrounded && (
             socket ? (
               // mesma altura do palco (igual ao player de vídeo); o resto da call fica abaixo, rolando
@@ -2212,7 +2329,7 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
                       onChange={(e) => onVideoVolumeChange(Number(e.target.value))}
                       className="w-20 accent-[#ff0033] cursor-pointer"
                     />
-                    <div className="relative">
+                    <div className="relative" data-dismiss-scope="video-menu">
                       <button
                         type="button"
                         onClick={() => setVideoMenu((m) => (m === 'captions' ? null : 'captions'))}
@@ -2277,7 +2394,7 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
                         </div>
                       )}
                     </div>
-                    <div className="relative">
+                    <div className="relative" data-dismiss-scope="video-menu">
                       <button
                         type="button"
                         onClick={() => setVideoMenu((m) => (m === 'speed' ? null : 'speed'))}
@@ -2389,17 +2506,22 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
                 ? stageHeight
                   ? 'flex gap-3 overflow-x-auto pb-1 flex-1 min-h-[9rem]'
                   : 'flex gap-3 overflow-x-auto pb-1 shrink-0 h-36'
-                : 'flex-1 grid gap-3 auto-rows-fr place-content-center'
+                : // janela estreita: as colunas diminuem e, sem espaço, os cards descem para a linha de baixo (rolando)
+                  'flex-1 min-h-0 overflow-y-auto grid gap-3'
             }
             style={
               !hasAnySpotlight
                 ? {
                     gridTemplateColumns:
                       participants.length <= 1
-                        ? 'minmax(280px, 520px)'
-                        : participants.length === 2
-                        ? 'repeat(2, minmax(240px, 1fr))'
-                        : 'repeat(auto-fit, minmax(240px, 1fr))',
+                        ? 'minmax(min(280px, 100%), 520px)'
+                        : 'repeat(auto-fit, minmax(min(240px, 100%), 1fr))',
+                    // centraliza quando sobra espaço, mas sem cortar o topo quando a grade passa da altura
+                    alignContent: 'safe center',
+                    justifyContent: 'safe center',
+                    // o card tem overflow-hidden (mínimo "0" para a grade): sem isto as linhas encolhiam para caber
+                    // na altura e os cards (16:9) ficavam por cima uns dos outros
+                    gridAutoRows: 'max-content',
                   }
                 : undefined
             }
@@ -2410,8 +2532,9 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
         </div>
 
         {/* Bottom Floating Call Control Dock */}
-        <div className="shrink-0 pb-4 pt-2 px-4 flex justify-center">
-          <div className="flex items-center gap-2.5 bg-[#2b2d31]/95 border border-white/10 px-4 py-2.5 rounded-lg shadow-2xl">
+        <div className="shrink-0 pb-4 pt-2 px-3 @3xl:px-4 flex justify-center min-w-0">
+          {/* janela estreita: os botões quebram em duas linhas em vez de sumir pelas bordas */}
+          <div className="flex flex-wrap items-center justify-center max-w-full gap-1.5 @3xl:gap-2.5 bg-[#2b2d31]/95 border border-white/10 px-2.5 @3xl:px-4 py-2 @3xl:py-2.5 rounded-lg shadow-2xl">
             <button
               type="button"
               disabled={!canSpeak && muted}
@@ -2487,6 +2610,20 @@ export const VoiceStage: React.FC<VoiceStageProps> = ({
             >
               <Palette className="w-5 h-5" />
             </button>
+
+            {gamesEnabled && (
+              <button
+                type="button"
+                onClick={toggleGames}
+                className={`relative w-11 h-11 rounded-full flex items-center justify-center cursor-pointer ${
+                  showGames ? 'bg-[#dbdee1] text-[#1e1f22]' : 'bg-[#2b2d31] hover:bg-[#404249] text-[#dbdee1]'
+                }`}
+                title="Jogos da call"
+              >
+                <Gamepad2 className="w-5 h-5" />
+                {gameSt && !showGames && <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 rounded-full bg-[#23a55a] border-2 border-[#1e1f22]" />}
+              </button>
+            )}
 
             <button
               type="button"

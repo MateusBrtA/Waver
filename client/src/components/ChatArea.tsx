@@ -35,6 +35,9 @@ import {
   BarChart3,
   CalendarDays,
   MessagesSquare,
+  AtSign,
+  AlarmClock,
+  Pencil,
 } from 'lucide-react';
 import { ApiClient, resolveMediaUrl } from '../lib/api';
 import { detectCodeLanguage, formatLanguageLabel, parseMessageSegments } from '../lib/codeDetect';
@@ -59,6 +62,9 @@ import { MessageExtras, QuickReactButton } from './MessageExtras';
 import { toggleFavoriteGif, useFavoriteGifs } from '../lib/favoriteGifs';
 import { isTextureLikeName } from '../lib/model3dUtils';
 import { EmojiPicker } from './EmojiPicker';
+import { useDismiss } from '../lib/useDismiss';
+import { reminderPresets } from '../lib/reminders';
+import { buildMentionIndex, findMentionQuery, mentionOptions, messageMentionsMe, splitMentions, type MentionOption } from '../lib/mentions';
 
 const Model3DInlinePreview = React.lazy(() => import('./Model3DInlinePreview'));
 
@@ -127,6 +133,13 @@ interface ChatAreaProps {
   /** pedido para rolar até uma mensagem (vindo da busca) */
   jumpRequest?: { id: string; seq: number } | null;
   onTyping?: (isTyping: boolean) => void;
+  /** caixa de entrada (menções + lembretes) */
+  onToggleInbox?: () => void;
+  inboxCount?: number;
+  /** "me lembre disso" (guardado neste PC) */
+  onRemindMessage?: (msg: ChatMessage, dueAt: number) => void;
+  /** editar a própria mensagem (servidor 4.6+; sem isto o botão não aparece) */
+  onEditMessage?: (msg: ChatMessage, content: string) => Promise<void>;
 }
 
 let lastIncomingFilesSeq = 0;
@@ -176,6 +189,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   upcomingEventsCount = 0,
   jumpRequest,
   onTyping,
+  onToggleInbox,
+  inboxCount = 0,
+  onRemindMessage,
+  onEditMessage,
 }) => {
   const isDm = Boolean(dmPeer);
   const isGroup = Boolean(dmGroup);
@@ -218,6 +235,15 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   // Pickers
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [showGifPicker, setShowGifPicker] = useState(false);
+  // clicar fora (ou Esc) fecha as mini abas do chat
+  const pinsWrapRef = useRef<HTMLDivElement>(null);
+  const gifPopRef = useRef<HTMLDivElement>(null);
+  const gifBtnRef = useRef<HTMLButtonElement>(null);
+  const emojiPopRef = useRef<HTMLDivElement>(null);
+  const emojiBtnRef = useRef<HTMLButtonElement>(null);
+  useDismiss(showPinsPopover, () => setShowPinsPopover(false), [pinsWrapRef]);
+  useDismiss(showGifPicker, () => setShowGifPicker(false), [gifPopRef, gifBtnRef]);
+  useDismiss(showEmojiPicker, () => setShowEmojiPicker(false), [emojiPopRef, emojiBtnRef]);
   const [gifTab, setGifTab] = useState<'favorites' | 'server' | 'search' | 'add'>('server');
   const favoriteGifs = useFavoriteGifs();
   const favoriteGifUrls = useMemo(() => new Set(favoriteGifs.map((g) => g.url)), [favoriteGifs]);
@@ -262,6 +288,98 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
   const typingTimerRef = useRef<number | null>(null);
+
+  // ---- "Lembrar" (menu flutuante no lugar do botão) e editar mensagem
+  const [remindMenu, setRemindMenu] = useState<{ msg: ChatMessage; x: number; y: number } | null>(null);
+  const [remindCustom, setRemindCustom] = useState('');
+  useDismiss(Boolean(remindMenu), () => setRemindMenu(null), [], { scope: 'remind-menu' });
+  const [editing, setEditing] = useState<{ id: string; text: string; saving?: boolean; error?: string } | null>(null);
+  const editRef = useRef<HTMLTextAreaElement>(null);
+  const canEditMsg = (m: ChatMessage) =>
+    Boolean(onEditMessage) && m.authorId === user.id && !m.transfer && !m.poll && !String(m.id).startsWith('lan-');
+  const startEdit = (m: ChatMessage) => {
+    if (!canEditMsg(m)) return;
+    setEditing({ id: m.id, text: m.content || '' });
+    requestAnimationFrame(() => {
+      const el = editRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  };
+  const saveEdit = async (m: ChatMessage) => {
+    if (!editing || !onEditMessage) return;
+    const next = editing.text.trim();
+    if (next === (m.content || '').trim()) {
+      setEditing(null);
+      return;
+    }
+    if (!next && !(m.attachments?.length || m.gifUrl)) {
+      setEditing({ ...editing, error: 'A mensagem não pode ficar vazia (para apagar, use a lixeira).' });
+      return;
+    }
+    setEditing({ ...editing, saving: true, error: '' });
+    try {
+      await onEditMessage(m, next);
+      setEditing(null);
+      requestAnimationFrame(() => textAreaRef.current?.focus());
+    } catch (err) {
+      setEditing((cur) => (cur ? { ...cur, saving: false, error: (err as Error)?.message || 'Não foi possível editar.' } : cur));
+    }
+  };
+
+  // ---- @menções: sugestões enquanto digita e destaque nas mensagens ----
+  const mentionIndex = useMemo(() => buildMentionIndex(members), [members]);
+  const canMentionEveryone = !isPrivateScope && Boolean(permissions?.mentionEveryone || permissions?.administrator);
+  const [mentionQ, setMentionQ] = useState<{ start: number; query: string } | null>(null);
+  const [mentionSel, setMentionSel] = useState(0);
+  const mentionPopRef = useRef<HTMLDivElement>(null);
+  const mentionOpts = useMemo<MentionOption[]>(
+    () => (mentionQ ? mentionOptions(mentionQ.query, members, user.id, canMentionEveryone) : []),
+    [mentionQ, members, user.id, canMentionEveryone]
+  );
+  const mentionOpen = Boolean(mentionQ) && mentionOpts.length > 0;
+  useDismiss(mentionOpen, () => setMentionQ(null), [mentionPopRef, textAreaRef]);
+  const updateMentionQuery = (el: HTMLTextAreaElement) => {
+    const q = el.selectionStart === el.selectionEnd ? findMentionQuery(el.value, el.selectionStart) : null;
+    setMentionQ((cur) => (cur?.start === q?.start && cur?.query === q?.query ? cur : q));
+    if (!q || q.start !== mentionQ?.start) setMentionSel(0);
+  };
+  const insertMention = (opt: MentionOption) => {
+    const el = textAreaRef.current;
+    if (!el || !mentionQ) return;
+    const caret = el.selectionStart;
+    const before = text.slice(0, mentionQ.start);
+    const after = text.slice(caret).replace(/^ /, '');
+    const inserted = `@${opt.insert} `;
+    const next = before + inserted + after;
+    setText(next);
+    setMentionQ(null);
+    const pos = before.length + inserted.length;
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    });
+  };
+  /** pinta os @Nome de um trecho de texto (clicar abre o perfil) */
+  const renderWithMentions = (part: string, msg: ChatMessage) => {
+    if (!part.includes('@')) return part;
+    return splitMentions(part, mentionIndex, user.id, Boolean(msg.mentionEveryone)).map((sg, k) => {
+      if (!sg.mention) return <React.Fragment key={k}>{sg.text}</React.Fragment>;
+      const target = sg.userId ? members.find((m) => m.id === sg.userId) : null;
+      return (
+        <span
+          key={k}
+          onClick={(e) => target && onUserClick(target, e)}
+          className={`rounded px-0.5 font-medium ${
+            sg.self ? 'bg-[#f0b232]/25 text-[#f8d07a]' : 'bg-[#5865f2]/25 text-[#c9cdfb]'
+          } ${target ? 'cursor-pointer hover:underline' : ''}`}
+        >
+          {sg.text}
+        </span>
+      );
+    });
+  };
 
   const pinnedMessages = useMemo(() => messages.filter((m) => Boolean(m.pinned)), [messages]);
   const hiddenCount = Math.max(0, messages.length - visibleLimit);
@@ -865,6 +983,22 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0 relative">
+          {onToggleInbox && (
+            <button
+              type="button"
+              data-dismiss-scope="inbox"
+              onClick={onToggleInbox}
+              className="relative p-1.5 rounded-md text-[#b5bac1] hover:text-white hover:bg-[#383a40] transition cursor-pointer"
+              title="Caixa de entrada: menções e lembretes"
+            >
+              <AtSign className="w-4 h-4" />
+              {inboxCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full bg-[#f23f42] text-white text-[9px] font-bold flex items-center justify-center">
+                  {inboxCount > 99 ? '99+' : inboxCount}
+                </span>
+              )}
+            </button>
+          )}
           {onOpenEvents && (
             <button
               type="button"
@@ -902,7 +1036,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             </button>
           )}
           {onPinMessage && (
-            <div className="relative">
+            <div className="relative" ref={pinsWrapRef}>
               <button
                 type="button"
                 onClick={() => setShowPinsPopover((v) => !v)}
@@ -1183,6 +1317,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           const isDirectImg = DIRECT_IMAGE_URL_REGEX.test(msg.content.trim());
           const authorObj = resolveAuthor(msg);
           const isHighlighted = highlightedMsgId === msg.id;
+          const mentionsMe = messageMentionsMe(msg, user);
 
           return (
             <div
@@ -1191,6 +1326,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               className={`group relative flex gap-3.5 px-2.5 py-1 rounded-md pc-message pc-cv transition ${
                 isHighlighted
                   ? 'bg-[#f0b232]/20 ring-1 ring-[#f0b232]/60'
+                  : mentionsMe
+                  ? 'bg-[#f0b232]/[0.09] hover:bg-[#f0b232]/[0.13] shadow-[inset_2px_0_0_#f0b232]'
                   : msg.pinned
                   ? 'bg-[#f0b232]/[0.04] hover:bg-[#f0b232]/[0.07]'
                   : 'hover:bg-white/[0.03]'
@@ -1249,9 +1386,44 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   </div>
                 )}
 
-                {msg.content && (
+                {editing?.id === msg.id ? (
+                  <div className="mt-1 mb-1">
+                    <textarea
+                      ref={editRef}
+                      value={editing.text}
+                      disabled={editing.saving}
+                      rows={Math.min(10, Math.max(1, editing.text.split('\n').length))}
+                      onChange={(e) => setEditing({ ...editing, text: e.target.value.slice(0, 4000), error: '' })}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setEditing(null);
+                        } else if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          void saveEdit(msg);
+                        }
+                      }}
+                      className="w-full resize-none rounded-lg bg-[#383a40] border border-[#5865f2]/60 focus:border-[#5865f2] outline-none px-3 py-2 text-sm text-[#dbdee1] leading-relaxed"
+                    />
+                    <div className="mt-1 flex items-center gap-2 text-[11px] text-[#949ba4]">
+                      <span>
+                        Esc para{' '}
+                        <button type="button" onClick={() => setEditing(null)} className="text-[#00a8fc] hover:underline cursor-pointer">
+                          cancelar
+                        </button>{' '}
+                        · Enter para{' '}
+                        <button type="button" onClick={() => void saveEdit(msg)} className="text-[#00a8fc] hover:underline cursor-pointer">
+                          salvar
+                        </button>
+                      </span>
+                      {editing.saving && <Loader2 className="w-3 h-3 animate-spin" />}
+                      {editing.error && <span className="text-[#f23f42]">{editing.error}</span>}
+                    </div>
+                  </div>
+                ) : msg.content && (
                   <div className="text-sm text-[#dbdee1] leading-relaxed">
-                    {parseMessageSegments(msg.content).map((seg, segIdx) => {
+                    {parseMessageSegments(msg.content).map((seg, segIdx, allSegs) => {
                       if (seg.type === 'code') {
                         return (
                           <CodeBlock
@@ -1277,8 +1449,16 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                                 {part}
                               </a>
                             ) : (
-                              <React.Fragment key={pi}>{part}</React.Fragment>
+                              <React.Fragment key={pi}>{renderWithMentions(part, msg)}</React.Fragment>
                             )
+                          )}
+                          {msg.editedAt && segIdx === allSegs.length - 1 && (
+                            <span
+                              className="ml-1 text-[10px] text-[#949ba4] select-none"
+                              title={`Editada em ${new Date(msg.editedAt).toLocaleString('pt-BR')}`}
+                            >
+                              (editado)
+                            </span>
                           )}
                         </div>
                       );
@@ -1542,6 +1722,31 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     <Pin className="w-3.5 h-3.5" />
                   </button>
                 )}
+                {canEditMsg(msg) && (
+                  <button
+                    type="button"
+                    onClick={() => startEdit(msg)}
+                    className="p-1.5 text-[#b5bac1] hover:text-white hover:bg-[#383a40] rounded cursor-pointer"
+                    title="Editar mensagem (↑ com a caixa vazia edita a última)"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                {onRemindMessage && (
+                  <button
+                    type="button"
+                    data-dismiss-scope="remind-menu"
+                    onClick={(e) => {
+                      const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                      setRemindCustom('');
+                      setRemindMenu((cur) => (cur?.msg.id === msg.id ? null : { msg, x: r.right, y: r.bottom }));
+                    }}
+                    className="p-1.5 text-[#b5bac1] hover:text-white hover:bg-[#383a40] rounded cursor-pointer"
+                    title="Lembrar desta mensagem mais tarde"
+                  >
+                    <AlarmClock className="w-3.5 h-3.5" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setReplyTo(msg)}
@@ -1645,7 +1850,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
         {/* GIF Picker */}
         {showGifPicker && (
-          <div className="absolute bottom-18 right-4 z-30 w-96 max-w-[calc(100vw-2rem)] bg-[#2b2d31] border border-[#1e1f22] rounded-lg shadow-2xl overflow-hidden flex flex-col max-h-[460px]">
+          <div
+            ref={gifPopRef}
+            className="absolute bottom-18 right-4 z-30 w-96 max-w-[calc(100vw-2rem)] bg-[#2b2d31] border border-[#1e1f22] rounded-lg shadow-2xl overflow-hidden flex flex-col max-h-[460px]"
+          >
             <div className="p-3 border-b border-[#1e1f22] space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-sm font-bold text-white flex items-center gap-1.5">
@@ -1836,9 +2044,112 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           </div>
         )}
 
+        {remindMenu && onRemindMessage && (
+          <div
+            data-dismiss-scope="remind-menu"
+            className="fixed z-[70] w-60 rounded-lg border border-white/10 bg-[#111214] shadow-2xl p-1.5 toast-enter"
+            style={{
+              left: Math.max(8, Math.min(remindMenu.x - 240, window.innerWidth - 248)),
+              top: Math.min(remindMenu.y + 6, window.innerHeight - 290),
+            }}
+          >
+            <div className="px-2 pt-1 pb-1.5 text-[10px] font-bold uppercase tracking-wide text-[#949ba4] flex items-center gap-1.5">
+              <AlarmClock className="w-3 h-3" /> Me lembre disso
+            </div>
+            {reminderPresets().map((p) => (
+              <button
+                key={p.label}
+                type="button"
+                onClick={() => {
+                  onRemindMessage(remindMenu.msg, p.at);
+                  setRemindMenu(null);
+                }}
+                className="w-full flex items-center justify-between px-2 py-1.5 rounded text-sm text-[#dbdee1] hover:bg-[#5865f2] hover:text-white cursor-pointer"
+              >
+                <span>{p.label}</span>
+                <span className="text-[11px] opacity-70">
+                  {new Date(p.at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+                </span>
+              </button>
+            ))}
+            <div className="mt-1 pt-1.5 border-t border-white/10 px-1 flex items-center gap-1.5">
+              <input
+                type="datetime-local"
+                value={remindCustom}
+                onChange={(e) => setRemindCustom(e.target.value)}
+                className="flex-1 min-w-0 bg-[#1e1f22] border border-white/10 rounded px-1.5 py-1 text-[11px] text-white [color-scheme:dark]"
+              />
+              <button
+                type="button"
+                disabled={!remindCustom || new Date(remindCustom).getTime() <= Date.now()}
+                onClick={() => {
+                  onRemindMessage(remindMenu.msg, new Date(remindCustom).getTime());
+                  setRemindMenu(null);
+                }}
+                className="px-2 py-1 rounded bg-[#5865f2] disabled:opacity-40 text-white text-[11px] font-semibold cursor-pointer disabled:cursor-not-allowed"
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* @menções: sugestões */}
+        {mentionOpen && (
+          <div
+            ref={mentionPopRef}
+            className="absolute bottom-18 left-4 z-30 w-80 max-w-[calc(100vw-2rem)] bg-[#2b2d31] border border-[#1e1f22] rounded-lg shadow-2xl overflow-hidden"
+          >
+            <div className="px-3 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wide text-[#949ba4]">Marcar alguém</div>
+            <div className="max-h-72 overflow-y-auto pb-1.5">
+              {mentionOpts.map((opt, idx) => (
+                <button
+                  key={opt.kind === 'user' ? opt.user?.id : opt.kind}
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onMouseEnter={() => setMentionSel(idx)}
+                  onClick={() => insertMention(opt)}
+                  className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-left cursor-pointer ${
+                    idx === mentionSel ? 'bg-[#404249]' : 'hover:bg-[#35373c]'
+                  }`}
+                >
+                  {opt.user ? (
+                    <Avatar
+                      name={opt.user.displayName}
+                      avatarUrl={opt.user.avatarUrl}
+                      color={opt.user.avatarColor}
+                      serverUrl={serverUrl}
+                      size="xs"
+                    />
+                  ) : (
+                    <span className="w-6 h-6 rounded-full bg-[#f0b232]/20 text-[#f0b232] flex items-center justify-center text-xs font-bold shrink-0">
+                      @
+                    </span>
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm text-white truncate">
+                      {opt.user ? opt.user.displayName : `@${opt.insert}`}
+                    </span>
+                    <span className="block text-[11px] text-[#949ba4] truncate">
+                      {opt.kind === 'everyone'
+                        ? 'Avisa todo mundo que pode ver este canal'
+                        : opt.kind === 'here'
+                        ? 'Avisa quem está online agora'
+                        : `@${opt.user?.username || ''}`}
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+            <div className="px-3 py-1.5 border-t border-[#1e1f22] text-[10px] text-[#949ba4]">
+              ↑↓ para escolher · Enter ou Tab para marcar · Esc para fechar
+            </div>
+          </div>
+        )}
+
         {/* Emoji Picker */}
         {showEmojiPicker && (
-          <div className="absolute bottom-18 right-12 z-30">
+          <div ref={emojiPopRef} className="absolute bottom-18 right-12 z-30">
             <EmojiPicker
               onClose={() => setShowEmojiPicker(false)}
               onPick={(em) => {
@@ -1987,6 +2298,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 onChange={(e) => {
                   const val = e.target.value;
                   setText(val);
+                  updateMentionQuery(e.target);
                   triggerTyping();
                   if (val.includes('```')) {
                     setDetectedCodeLang(null);
@@ -1996,7 +2308,29 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   }
                 }}
                 onPaste={handlePaste}
+                onSelect={(e) => updateMentionQuery(e.currentTarget)}
                 onKeyDown={(e) => {
+                  if (mentionOpen) {
+                    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      const n = mentionOpts.length;
+                      setMentionSel((i) => (i + (e.key === 'ArrowDown' ? 1 : -1) + n) % n);
+                      return;
+                    }
+                    if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                      e.preventDefault();
+                      insertMention(mentionOpts[Math.min(mentionSel, mentionOpts.length - 1)]);
+                      return;
+                    }
+                  }
+                  if (e.key === 'ArrowUp' && !text && onEditMessage) {
+                    const last = [...messages].reverse().find((m) => canEditMsg(m));
+                    if (last) {
+                      e.preventDefault();
+                      startEdit(last);
+                      return;
+                    }
+                  }
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     handleSend();
@@ -2015,6 +2349,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               <div className="flex items-center gap-1 shrink-0 pb-0.5">
                 {!isPureLanDm && (
                   <button
+                    ref={gifBtnRef}
                     type="button"
                     disabled={!canAttach}
                     onClick={() => {
@@ -2032,6 +2367,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   </button>
                 )}
                 <button
+                  ref={emojiBtnRef}
                   type="button"
                   disabled={!canSend}
                   onClick={() => {

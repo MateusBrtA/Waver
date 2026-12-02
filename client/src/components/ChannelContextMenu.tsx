@@ -33,6 +33,9 @@ interface ChannelContextMenuProps {
   onCopyLink: () => void;
   onSetMuted: (muted: boolean) => void;
   onSetNotifyLevel: (level: 'all' | 'mentions' | 'nothing') => void;
+  /** só canais de voz: modo de voz neste canal ('default' = o das configurações) */
+  voiceMode?: 'default' | 'vad' | 'ptt';
+  onSetVoiceMode?: (mode: 'default' | 'vad' | 'ptt') => void;
   onMoveToCategory: (categoryId: string | null) => void;
   onEditChannel: () => void;
   onDuplicateChannel: () => void;
@@ -58,6 +61,8 @@ export const ChannelContextMenu: React.FC<ChannelContextMenuProps> = ({
   onCopyLink,
   onSetMuted,
   onSetNotifyLevel,
+  voiceMode = 'default',
+  onSetVoiceMode,
   onMoveToCategory,
   onEditChannel,
   onDuplicateChannel,
@@ -66,7 +71,7 @@ export const ChannelContextMenu: React.FC<ChannelContextMenuProps> = ({
   onClose,
 }) => {
   const ref = useRef<HTMLDivElement>(null);
-  const [sub, setSub] = useState<'none' | 'mute' | 'notify' | 'move'>('none');
+  const [sub, setSub] = useState<'none' | 'mute' | 'notify' | 'move' | 'voice'>('none');
   const [pos, setPos] = useState({ left: x, top: y });
 
   useEffect(() => {
@@ -261,6 +266,54 @@ export const ChannelContextMenu: React.FC<ChannelContextMenuProps> = ({
           </div>
         )}
       </div>
+
+      {/* Modo de voz só neste canal (ex.: apertar para falar na sala da jogatina) */}
+      {channel.type === 'voice' && onSetVoiceMode && (
+        <div className="relative" onMouseEnter={() => setSub('voice')} onMouseLeave={() => setSub('none')}>
+          <button
+            type="button"
+            onClick={() => setSub((s) => (s === 'voice' ? 'none' : 'voice'))}
+            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-[3px] hover:bg-[#4752c4] hover:text-white cursor-pointer text-left"
+          >
+            <div>
+              <div>Modo de voz neste canal</div>
+              <div className="text-[10px] text-[#949ba4]">
+                {voiceMode === 'ptt' ? 'Apertar para falar' : voiceMode === 'vad' ? 'Detecção de voz' : 'Igual às configurações'}
+              </div>
+            </div>
+            <ChevronRight className="w-4 h-4 shrink-0" />
+          </button>
+          {sub === 'voice' && (
+            <div
+              className={`absolute top-0 ${openLeft ? 'right-full mr-1' : 'left-full ml-1'} w-56 bg-[#111214] border border-[#2b2d31] rounded-md shadow-2xl p-1 space-y-0.5 text-xs`}
+            >
+              {(
+                [
+                  ['default', 'Igual às configurações', 'O modo escolhido em Voz e Vídeo'],
+                  ['vad', 'Detecção de voz', 'Transmite quando você fala'],
+                  ['ptt', 'Apertar para falar', 'Só transmite segurando a tecla'],
+                ] as const
+              ).map(([val, lbl, hint]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => {
+                    onSetVoiceMode(val);
+                    onClose();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[3px] hover:bg-[#4752c4] hover:text-white cursor-pointer text-left"
+                >
+                  <span>
+                    <span className="block">{lbl}</span>
+                    <span className="block text-[10px] opacity-70">{hint}</span>
+                  </span>
+                  {voiceMode === val && <Check className="w-3 h-3 shrink-0" />}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Mover para categoria */}
       {canManageChannels && (

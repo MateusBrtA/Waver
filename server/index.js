@@ -37,6 +37,7 @@ import { clearMediaCache, enforceStorageLimit, getStorageStats } from './storage
 import { createUpdateHelper } from './updater.js';
 import wbRoom from './wbRoom.cjs';
 import recConsentMod from './recConsent.cjs';
+import gameRoomMod from './gameRoom.cjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -102,6 +103,51 @@ export function getNetworkAddresses(port) {
   const publicUrl = String(process.env.PULSECORD_PUBLIC_URL || '').trim().replace(/\/+$/, '');
   if (publicUrl) addresses.push({ name: 'Endereço público', address: publicUrl, url: publicUrl, priority: 0 });
   return addresses.sort((a, b) => a.priority - b.priority);
+}
+
+// O que este servidor entende: o app esconde botões de recursos que um servidor mais antigo não tem
+const SERVER_FEATURES = ['mentions', 'mentionInbox', 'editMessages', 'statusExpiry', 'games'];
+
+// ---- @menções ----
+// O texto continua "@Nome" (apps antigos mostram normal); o servidor anota quem foi marcado em `mentions`
+// e se houve @everyone/@here de quem tem permissão em `mentionEveryone`.
+const MENTION_WORD = /[\p{L}\p{N}_]/u;
+function parseMentions(dbObj, content, canEveryone) {
+  // trechos de código não marcam ninguém
+  const text = String(content || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+    .toLowerCase();
+  if (!text.includes('@')) return { mentions: [], mentionEveryone: false };
+  const names = [];
+  for (const u of dbObj.users || []) {
+    for (const n of new Set([u.displayName, u.username])) {
+      const name = String(n || '').trim().toLowerCase();
+      if (name) names.push([name, u.id]);
+    }
+  }
+  // o nome mais longo ganha ("@Ana Clara" não vira "@Ana")
+  names.sort((a, b) => b[0].length - a[0].length);
+  const ids = new Set();
+  let mentionEveryone = false;
+  for (let i = text.indexOf('@'); i !== -1; i = text.indexOf('@', i + 1)) {
+    if (i > 0 && MENTION_WORD.test(text[i - 1])) continue; // e-mail, palavra@algo
+    const endsAt = (len) => {
+      const after = text[i + 1 + len];
+      return after === undefined || !MENTION_WORD.test(after);
+    };
+    if (canEveryone && (text.startsWith('everyone', i + 1) && endsAt(8) || text.startsWith('here', i + 1) && endsAt(4))) {
+      mentionEveryone = true;
+      continue;
+    }
+    for (const [name, id] of names) {
+      if (text.startsWith(name, i + 1) && endsAt(name.length)) {
+        ids.add(id);
+        break;
+      }
+    }
+  }
+  return { mentions: [...ids].slice(0, 50), mentionEveryone };
 }
 
 function getDmPairKey(idA, idB) {
@@ -278,6 +324,8 @@ export function createPulseCordServer(options = {}) {
       statusType: u.statusType || 'online',
       customStatusEmoji: u.customStatusEmoji || '',
       customStatusText: u.customStatusText || '',
+      statusExpiresAt: u.statusExpiresAt || null,
+      customStatusExpiresAt: u.customStatusExpiresAt || null,
       role: u.role || 'member',
       roleIds,
       badges: Array.isArray(u.badges) ? u.badges : ['nitro', 'early'],
@@ -600,6 +648,30 @@ export function createPulseCordServer(options = {}) {
   let activePort = PORT;
   let advertiser = null;
   let cachePruneTimer = null;
+  let statusSweepTimer = null;
+  // status com prazo ("Ocupado por 1 hora", balão "até hoje"): vale também com o app da pessoa fechado
+  function sweepExpiredStatuses() {
+    const db = getDb();
+    const now = Date.now();
+    let changed = false;
+    for (const u of db.users) {
+      if (u.statusExpiresAt && u.statusExpiresAt <= now) {
+        u.statusExpiresAt = null;
+        if (u.statusType && u.statusType !== 'online') u.statusType = 'online';
+        changed = true;
+      }
+      if (u.customStatusExpiresAt && u.customStatusExpiresAt <= now) {
+        u.customStatusExpiresAt = null;
+        u.customStatusText = '';
+        u.customStatusEmoji = '';
+        changed = true;
+      }
+    }
+    if (changed) {
+      saveDb();
+      broadcastUsers();
+    }
+  }
 
   // SFU opcional (mediasoup): só liga com PULSECORD_SFU=1/auto e se o mediasoup carregar nesta máquina
   const sfu = createSfuManager({
@@ -2737,6 +2809,53 @@ function sanitizeActivity(a) {
     }
   }
 
+  // Caixa de menções: mensagens que me marcaram (pelo nome ou @everyone/@here), mais novas primeiro, só dos canais
+  // (e threads desses canais) que eu vejo. Percorre cada canal do fim para o começo e para no `since`.
+  app.get('/api/mentions', requireAuth, (req, res) => {
+    const db = getDb();
+    const me = req.user;
+    const since = Math.max(0, Number(req.query.since) || Date.now() - 14 * 24 * 3600 * 1000);
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit) || 50));
+    const visible = new Map(
+      db.channels.filter((c) => c.type === 'text' && computeChannelPermissions(db, me, c).viewChannels).map((c) => [c.id, c])
+    );
+    const hits = (m) =>
+      m &&
+      m.authorId !== me.id &&
+      (m.mentionEveryone || (Array.isArray(m.mentions) && m.mentions.includes(me.id)));
+    const found = [];
+    const scan = (list, ch, threadParentId) => {
+      for (let i = list.length - 1; i >= 0; i--) {
+        const m = list[i];
+        if (!m || m.createdAt <= since) break; // lista em ordem de envio
+        if (hits(m)) {
+          found.push({
+            id: m.id,
+            channelId: ch.id,
+            channelName: ch.name,
+            threadParentId: threadParentId || null,
+            authorId: m.authorId,
+            authorName: m.authorName,
+            authorAvatar: m.authorAvatar || null,
+            authorColor: m.authorColor || '#5865F2',
+            content: String(m.content || '').slice(0, 600),
+            mentions: m.mentions,
+            mentionEveryone: Boolean(m.mentionEveryone),
+            createdAt: m.createdAt,
+          });
+        }
+      }
+    };
+    for (const ch of visible.values()) scan(db.messages[ch.id] || [], ch, null);
+    for (const [parentId, list] of Object.entries(db.threadMessages || {})) {
+      if (!Array.isArray(list) || !list.length) continue;
+      const ch = visible.get(list[list.length - 1]?.channelId);
+      if (ch) scan(list, ch, parentId);
+    }
+    found.sort((a, b) => b.createdAt - a.createdAt);
+    res.json({ mentions: found.slice(0, limit), total: found.length });
+  });
+
   app.get('/api/search', requireAuth, (req, res) => {
     const db = getDb();
     const q = foldText(req.query.q).trim().slice(0, 200);
@@ -3459,10 +3578,18 @@ function sanitizeActivity(a) {
     getChannelOf: (sid) => socketVoiceChannel.get(sid),
   });
 
+  // Jogos da call (server/gameRoom.cjs): o servidor sorteia, conta o tempo e guarda os segredos
+  const games = gameRoomMod.createGames({
+    io,
+    getRoom: (channelId) => voiceRooms.get(channelId),
+    getChannelOf: (sid) => socketVoiceChannel.get(sid),
+  });
+
   function leaveVoiceRoom(socket) {
     const prevChannelId = socketVoiceChannel.get(socket.id);
     if (!prevChannelId) return;
     recConsent.onLeave(socket.id, prevChannelId);
+    games.onLeave(socket.id, prevChannelId);
 
     socketVoiceChannel.delete(socket.id);
     socket.leave(`voice:${prevChannelId}`);
@@ -3534,6 +3661,7 @@ function sanitizeActivity(a) {
       sounds: db.sounds,
       musicLibrary: db.musicLibrary,
       savedGifs: db.savedGifs,
+      features: SERVER_FEATURES,
     });
     broadcastUsers();
     advertiser?.broadcastNow();
@@ -3550,12 +3678,21 @@ function sanitizeActivity(a) {
       broadcastUsers();
     });
 
-    socket.on('user:status', ({ statusType, customStatusEmoji, customStatusText }) => {
+    socket.on('user:status', ({ statusType, customStatusEmoji, customStatusText, statusExpiresAt, customStatusExpiresAt } = {}) => {
       const u = getDb().users.find((x) => x.id === socket.data.userId);
       if (!u) return;
       if (['online', 'idle', 'dnd', 'invisible'].includes(statusType)) u.statusType = statusType;
       if (typeof customStatusEmoji === 'string') u.customStatusEmoji = oneEmoji(customStatusEmoji);
       if (typeof customStatusText === 'string') u.customStatusText = customStatusText.trim().slice(0, 64);
+      // prazos ("Ocupado por 1 hora"): no futuro e até 31 dias; null tira
+      const until = (v) => {
+        const n = Number(v);
+        return Number.isFinite(n) && n > Date.now() && n < Date.now() + 31 * 24 * 3600 * 1000 ? Math.floor(n) : null;
+      };
+      if (statusExpiresAt !== undefined) u.statusExpiresAt = until(statusExpiresAt);
+      if (customStatusExpiresAt !== undefined) u.customStatusExpiresAt = until(customStatusExpiresAt);
+      if (u.statusType === 'online') u.statusExpiresAt = null;
+      if (!u.customStatusText && !u.customStatusEmoji) u.customStatusExpiresAt = null;
       saveDb();
       broadcastUsers();
     });
@@ -3633,6 +3770,9 @@ function sanitizeActivity(a) {
         createdAt: Date.now(),
       };
       if (poll) msg.poll = poll;
+      const mentionInfo = parseMentions(currentDb, content, Boolean(cPerms.mentionEveryone || cPerms.administrator));
+      if (mentionInfo.mentions.length) msg.mentions = mentionInfo.mentions;
+      if (mentionInfo.mentionEveryone) msg.mentionEveryone = true;
 
       if (threadParent) {
         msg.threadParentId = threadParent.id;
@@ -3660,6 +3800,82 @@ function sanitizeActivity(a) {
       saveDb();
 
       emitToChannel(channel, 'chat:message', msg);
+      cb?.({ ok: true, message: msg });
+    });
+
+    // Editar a própria mensagem: texto novo, menções lidas de novo (sem avisar de novo quem já foi marcado)
+    const editRate = { at: 0, n: 0 };
+    const editAllowed = () => {
+      const now = Date.now();
+      if (now - editRate.at > 10_000) {
+        editRate.at = now;
+        editRate.n = 0;
+      }
+      return ++editRate.n <= 20;
+    };
+    const applyEdit = (msg, content, canEveryone) => {
+      msg.content = content;
+      msg.editedAt = Date.now();
+      const info = parseMentions(getDb(), content, canEveryone);
+      if (info.mentions.length) msg.mentions = info.mentions;
+      else delete msg.mentions;
+      if (info.mentionEveryone) msg.mentionEveryone = true;
+      else delete msg.mentionEveryone;
+    };
+    socket.on('chat:edit', (payload, cb) => {
+      const db = getDb();
+      const actor = db.users.find((u) => u.id === socket.data.userId);
+      const ch = db.channels.find((c) => c.id === payload?.channelId && c.type === 'text');
+      if (!actor || !ch) return cb?.({ error: 'Canal inválido.' });
+      const perms = computeChannelPermissions(db, actor, ch);
+      if (!perms.viewChannels) return cb?.({ error: 'Sem acesso a este canal.' });
+      if (!editAllowed()) return cb?.({ error: 'Muitas edições seguidas. Espere um pouco.' });
+      const msg = findChannelMessage(db, ch.id, String(payload?.messageId || ''), String(payload?.threadParentId || ''));
+      if (!msg) return cb?.({ error: 'Mensagem não encontrada.' });
+      if (msg.authorId !== actor.id) return cb?.({ error: 'Você só pode editar as suas mensagens.' });
+      if (msg.poll || msg.transfer) return cb?.({ error: 'Esse tipo de mensagem não pode ser editado.' });
+      const content = String(payload?.content || '').trim().slice(0, 4000);
+      if (!content && !(msg.attachments?.length || msg.gifUrl)) return cb?.({ error: 'A mensagem não pode ficar vazia.' });
+      applyEdit(msg, content, Boolean(perms.mentionEveryone || perms.administrator));
+      saveDb();
+      emitMessageUpdated(ch, msg);
+      cb?.({ ok: true, message: msg });
+    });
+
+    socket.on('dm:edit', (payload, cb) => {
+      const db = getDb();
+      const actor = db.users.find((u) => u.id === socket.data.userId);
+      if (!actor || !payload?.toUserId || !payload?.messageId) return cb?.({ error: 'Parâmetros inválidos.' });
+      if (!editAllowed()) return cb?.({ error: 'Muitas edições seguidas. Espere um pouco.' });
+      const pairKey = getDmPairKey(actor.id, String(payload.toUserId));
+      const msg = (db.directMessages[pairKey] || []).find((m) => m.id === payload.messageId);
+      if (!msg) return cb?.({ error: 'Mensagem não encontrada.' });
+      if (msg.authorId !== actor.id) return cb?.({ error: 'Você só pode editar as suas mensagens.' });
+      if (msg.transfer) return cb?.({ error: 'Esse tipo de mensagem não pode ser editado.' });
+      const content = String(payload?.content || '').trim().slice(0, 4000);
+      if (!content && !(msg.attachments?.length || msg.gifUrl)) return cb?.({ error: 'A mensagem não pode ficar vazia.' });
+      applyEdit(msg, content, false);
+      saveDb();
+      emitToUser(actor.id, 'dm:message-updated', { pairKey, message: msg });
+      if (String(payload.toUserId) !== actor.id) emitToUser(String(payload.toUserId), 'dm:message-updated', { pairKey, message: msg });
+      cb?.({ ok: true, message: msg });
+    });
+
+    socket.on('dm-group:edit', (payload, cb) => {
+      const db = getDb();
+      const actor = db.users.find((u) => u.id === socket.data.userId);
+      const group = db.dmGroups?.[String(payload?.groupId || '')];
+      if (!actor || !group || !group.memberIds.includes(actor.id)) return cb?.({ error: 'Grupo inválido ou sem acesso.' });
+      if (!editAllowed()) return cb?.({ error: 'Muitas edições seguidas. Espere um pouco.' });
+      const msg = (db.groupMessages?.[group.id] || []).find((m) => m.id === payload?.messageId);
+      if (!msg) return cb?.({ error: 'Mensagem não encontrada.' });
+      if (msg.authorId !== actor.id) return cb?.({ error: 'Você só pode editar as suas mensagens.' });
+      if (msg.transfer) return cb?.({ error: 'Esse tipo de mensagem não pode ser editado.' });
+      const content = String(payload?.content || '').trim().slice(0, 4000);
+      if (!content && !(msg.attachments?.length || msg.gifUrl)) return cb?.({ error: 'A mensagem não pode ficar vazia.' });
+      applyEdit(msg, content, false);
+      saveDb();
+      for (const uid of group.memberIds) emitToUser(uid, 'dm-group:message-updated', { groupId: group.id, message: msg });
       cb?.({ ok: true, message: msg });
     });
 
@@ -4006,6 +4222,7 @@ function sanitizeActivity(a) {
       socketVoiceChannel.set(socket.id, channelId);
       socket.join(`voice:${channelId}`);
       recConsent.onJoin(channelId, socket.id);
+      games.onJoin(channelId, socket.id);
 
       // Mesma conta entrando por outro socket: o antigo sai da call (como no Discord). Feito depois de
       // adicionar o novo, para a sala não ficar vazia e pausar música/vídeo numa simples reconexão.
@@ -4148,6 +4365,18 @@ function sanitizeActivity(a) {
         });
       }
       broadcastVoiceRooms();
+    });
+
+    // "Falando mutado": só um sinal para a sala (a pessoa ligou a opção); nenhum áudio sai daqui
+    let lastMutedSpeakAt = 0;
+    socket.on('voice:muted-speaking', () => {
+      const channelId = socketVoiceChannel.get(socket.id);
+      const participant = channelId ? voiceRooms.get(channelId)?.get(socket.id) : null;
+      if (!participant || !participant.muted) return;
+      const now = Date.now();
+      if (now - lastMutedSpeakAt < 4000) return;
+      lastMutedSpeakAt = now;
+      socket.to(`voice:${channelId}`).emit('voice:muted-speaking', { socketId: socket.id, userId: participant.userId });
     });
 
     // ---- Palco: levantar a mão, chamar para falar, voltar para a plateia
@@ -4845,6 +5074,9 @@ function sanitizeActivity(a) {
       }
     });
 
+    // Jogos: a sala é sempre a call em que a pessoa está
+    games.attach(socket);
+
     // Quadro / estúdio de arte: regras únicas (server/wbRoom.cjs), também usadas pela call LAN
     wbRoom.attachWhiteboard(socket, {
       getState: (ch) => getOrCreateWhiteboardState(ch),
@@ -4968,6 +5200,8 @@ function sanitizeActivity(a) {
 
         runStorageEnforce(0);
         cachePruneTimer = setInterval(() => runStorageEnforce(0), 5 * 60 * 1000);
+        if (statusSweepTimer) clearInterval(statusSweepTimer);
+        statusSweepTimer = setInterval(sweepExpiredStatuses, 30 * 1000);
 
         if (options.enableDiscovery !== false) {
           advertiser?.stop();
@@ -5019,6 +5253,11 @@ function sanitizeActivity(a) {
         clearInterval(cachePruneTimer);
         cachePruneTimer = null;
       }
+      if (statusSweepTimer) {
+        clearInterval(statusSweepTimer);
+        statusSweepTimer = null;
+      }
+      games.stopAll();
       advertiser?.stop();
       advertiser = null;
       saveDbNow();

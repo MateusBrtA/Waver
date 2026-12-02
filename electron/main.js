@@ -982,8 +982,6 @@ if (!gotLock) {
           });
 
           const chosenId = pendingScreenCapture?.sourceId;
-          const shareAudio = pendingScreenCapture?.shareAudio ?? true;
-          const useProcessLoopback = Boolean(pendingScreenCapture?.useProcessLoopback);
           pendingScreenCapture = null;
 
           const selected =
@@ -998,14 +996,9 @@ if (!gotLock) {
 
           activeSharedDisplayId = selected.display_id || null;
 
-          // When Process-Excluded WASAPI Loopback is active, capture ONLY video here so PulseCord's own audio isn't echoed!
-          if (useProcessLoopback) {
-            callback({ video: selected });
-          } else if (shareAudio && process.platform === 'win32') {
-            callback({ video: selected, audio: 'loopback' });
-          } else {
-            callback({ video: selected });
-          }
+          // Sem o helper, NUNCA o áudio do sistema inteiro: ele leva junto as vozes da chamada e quem assiste
+          // escuta a própria voz de volta. O som da tela vem só do helper (sem o próprio app); sem ele, vai sem som.
+          callback({ video: selected });
         } catch (err) {
           console.error('[Electron] DisplayMediaRequestHandler error:', err);
           callback({});
@@ -1044,12 +1037,31 @@ if (!gotLock) {
     });
 
     // Process-Excluded WASAPI Loopback (captures PC audio EXCLUDING PulseCord itself -> Zero Echo!)
-    ipcMain.handle('loopback:start', async () => {
-      return processLoopback.start((frameBuffer) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('loopback:pcm', frameBuffer);
-        }
-      });
+    // opts.windowSourceId ("window:<hwnd>:0"): só o som do app daquela janela. Janela do próprio Waver não vale
+    // (levaria as vozes da call junto): nesse caso fica o PC inteiro sem o Waver.
+    ipcMain.handle('loopback:start', async (_e, opts) => {
+      let includeWindow = '';
+      const m = /^window:(\d{1,20}):\d+$/.exec(String(opts?.windowSourceId || ''));
+      if (m) {
+        const own = BrowserWindow.getAllWindows().some((w) => {
+          try {
+            const h = w.getNativeWindowHandle();
+            const v = h.length >= 8 ? h.readBigUInt64LE(0) : BigInt(h.readUInt32LE(0));
+            return v.toString() === m[1];
+          } catch {
+            return false;
+          }
+        });
+        if (!own) includeWindow = m[1];
+      }
+      return processLoopback.start(
+        (frameBuffer) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('loopback:pcm', frameBuffer);
+          }
+        },
+        { includeWindow },
+      );
     });
     ipcMain.handle('loopback:stop', () => {
       processLoopback.stop();

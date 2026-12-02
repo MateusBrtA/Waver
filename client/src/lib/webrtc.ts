@@ -73,6 +73,7 @@ export interface WebRTCManagerCallbacks {
   onRemoteInputReceived?: (fromSocketId: string, event: RemoteInputEvent) => void;
   onMutedMicSpeaking?: () => void;
   onError: (msg: string) => void;
+  onInfo?: (msg: string) => void;
 }
 
 function getResolutionDimensions(res: ScreenShareConfig['resolution']): { width?: number; height?: number } {
@@ -910,6 +911,7 @@ export class WebRTCManager {
     if (!this.activeChannelId) return false;
     if (this.screenStream) this.stopScreenShare();
 
+    let pendingHelper: Promise<LoopbackBridgeHandle | null> | null = null;
     try {
       const lowLatency = config.lowLatencyGaming !== false;
       const targetRes = config.qualityMode === 'auto' ? '1080p' : config.resolution;
@@ -919,18 +921,37 @@ export class WebRTCManager {
 
       const dims = getResolutionDimensions(targetRes);
 
-      let loopback: LoopbackBridgeHandle | null = null;
-      let useProcessLoopback = false;
-      if (window.electronAPI?.isElectron && config.shareAudio) {
-        loopback = await createProcessLoopbackAudioTrack().catch(() => null);
-        useProcessLoopback = Boolean(loopback);
+      // No app de PC o som da tela vem SÓ do helper que captura o PC sem o próprio app (sem as vozes da chamada).
+      // Ele já falhou por demorar a abrir: tenta de novo uma vez. Se não der, a tela vai sem som em vez de mandar
+      // o áudio do sistema inteiro (quem assiste escutaria a própria voz de volta).
+      // Ele abre em paralelo com a captura da tela (a tela não espera o áudio para começar).
+      const desktopApp = Boolean(window.electronAPI?.isElectron);
+      if (desktopApp && config.shareAudio) {
+        const wantAppOnly = config.audioScope === 'app' && /^window:/.test(config.sourceId || '');
+        pendingHelper = (async () => {
+          // "Só o som deste app": se o Windows não deixar (ou a janela é do próprio Waver), cai no PC inteiro
+          if (wantAppOnly) {
+            const only = await createProcessLoopbackAudioTrack({ windowSourceId: config.sourceId }).catch(() => null);
+            if (only) return only;
+            this.callbacks.onInfo?.('Não deu para pegar só o som deste app; a tela vai com o som do PC (sem as vozes da call).');
+          }
+          const t0 = Date.now();
+          let h = await createProcessLoopbackAudioTrack().catch(() => null);
+          // falhou rápido (ex.: o anterior ainda fechando): tenta de novo; se esgotou o tempo, não faz esperar o dobro
+          if (!h && Date.now() - t0 < 5000) {
+            await new Promise((r) => setTimeout(r, 400));
+            h = await createProcessLoopbackAudioTrack().catch(() => null);
+          }
+          return h;
+        })();
       }
 
-      if (window.electronAPI?.isElectron && config.sourceId) {
-        await window.electronAPI.prepareScreenCapture({
+      if (desktopApp && config.sourceId) {
+        await window.electronAPI!.prepareScreenCapture({
           sourceId: config.sourceId,
           shareAudio: config.shareAudio,
-          useProcessLoopback,
+          // o processo principal só entrega o vídeo; o som vem do helper
+          useProcessLoopback: false,
         });
       }
 
@@ -941,7 +962,7 @@ export class WebRTCManager {
           frameRate: { ideal: targetFps, max: targetFps },
         },
         audio:
-          config.shareAudio && !useProcessLoopback
+          config.shareAudio && !desktopApp
             ? ({
                 restrictOwnAudio: true,
                 echoCancellation: false,
@@ -957,7 +978,6 @@ export class WebRTCManager {
       const videoTrack = rawDisplayStream.getVideoTracks()[0];
       if (!videoTrack) {
         rawDisplayStream.getTracks().forEach((t) => t.stop());
-        loopback?.stop();
         throw new Error('Nenhuma faixa de vídeo capturada.');
       }
 
@@ -972,6 +992,8 @@ export class WebRTCManager {
       videoTrack.contentHint = config.contentMode;
       videoTrack.onended = () => this.stopScreenShare();
 
+      const loopback = pendingHelper ? await pendingHelper : null;
+      const audioUnavailable = Boolean(pendingHelper) && !loopback;
       let audioTrack: MediaStreamTrack | null = null;
       let stream: MediaStream = rawDisplayStream;
       if (loopback) {
@@ -992,6 +1014,12 @@ export class WebRTCManager {
       this.prevPacketsSent = 0;
 
       this.broadcastStreamsMeta();
+      pendingHelper = null;
+      if (audioUnavailable) {
+        this.callbacks.onError(
+          'A tela está sendo transmitida sem som: não deu para separar o áudio do PC das vozes da chamada (sem isso, quem assiste escutaria a própria voz). Tente parar e transmitir de novo.'
+        );
+      }
 
       for (const ctx of this.peers.values()) {
         ctx.screenVideoSender = ctx.pc.addTrack(videoTrack, stream);
@@ -1015,6 +1043,8 @@ export class WebRTCManager {
       this.emitLocalState();
       return true;
     } catch (err: unknown) {
+      // cancelou a escolha da tela (ou deu erro antes de começar): o helper de áudio não fica rodando à toa
+      void pendingHelper?.then((h) => h?.stop());
       const e = err as Error;
       if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') {
         console.error('[WebRTC] Erro ao compartilhar tela:', err);

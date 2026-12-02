@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Search, X } from 'lucide-react';
+import { useDismiss } from '../lib/useDismiss';
 
 /**
  * Seletor de emoji completo: todos os emojis que a fonte do Windows (Segoe UI Emoji) desenha,
@@ -120,6 +121,8 @@ export const EmojiPicker: React.FC<EmojiPickerProps> = ({ onPick, onClose, class
     }
   });
   const [toneOpen, setToneOpen] = useState(false);
+  const toneWrapRef = useRef<HTMLDivElement>(null);
+  useDismiss(toneOpen, () => setToneOpen(false), [toneWrapRef], { escape: false });
   const [recent, setRecent] = useState<string[]>(readRecent);
   const [hover, setHover] = useState<Row | null>(null);
   const [activeGroup, setActiveGroup] = useState(-1);
@@ -242,7 +245,7 @@ export const EmojiPicker: React.FC<EmojiPickerProps> = ({ onPick, onClose, class
             </button>
           )}
         </div>
-        <div className="relative">
+        <div className="relative" ref={toneWrapRef}>
           <button
             type="button"
             onClick={() => setToneOpen((v) => !v)}

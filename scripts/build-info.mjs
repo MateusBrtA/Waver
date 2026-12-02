@@ -22,7 +22,10 @@ const bin = fs.existsSync(binDir)
         return `${n}:${useSrc ? 'src:' : ''}${crypto.createHash('sha256').update(data).digest('hex')}`;
       })
   : [];
-const runtime = crypto.createHash('sha256').update(JSON.stringify({ v: 1, electron, bin })).digest('hex').slice(0, 32);
+// o ícone fica dentro do .exe: logo nova só chega com o .exe completo (a atualização leve não troca o ícone)
+const iconFile = path.join(root, 'electron', 'icon.ico');
+const icon = fs.existsSync(iconFile) ? crypto.createHash('sha256').update(fs.readFileSync(iconFile)).digest('hex') : '';
+const runtime = crypto.createHash('sha256').update(JSON.stringify({ v: 1, electron, bin, icon })).digest('hex').slice(0, 32);
 // sem data: o arquivo só muda quando o motor muda (senão toda versão pareceria mudar o processo principal)
 fs.writeFileSync(path.join(root, 'electron', 'build-info.json'), JSON.stringify({ runtime, electron }, null, 2) + '\n');
 console.log(`[build-info] runtime ${runtime} (Electron ${electron}, ${bin.length} binários)`);

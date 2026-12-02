@@ -61,3 +61,29 @@ export function loadSelfId(url: string): string | null {
     return null;
   }
 }
+
+// Menções ainda não vistas, por canal (o número vermelho no canal e no servidor)
+const MENTION_PREFIX = 'waver_mentions:';
+export type MentionMap = Record<string, number>;
+
+export function loadMentionMap(url: string): MentionMap {
+  try {
+    const raw = localStorage.getItem(MENTION_PREFIX + serverKey(url));
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: MentionMap = {};
+    for (const [k, v] of Object.entries(parsed)) if (Number(v) > 0) out[k] = Math.min(999, Math.floor(Number(v)));
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveMentionMap(url: string, map: MentionMap) {
+  try {
+    if (Object.keys(map).length) localStorage.setItem(MENTION_PREFIX + serverKey(url), JSON.stringify(map));
+    else localStorage.removeItem(MENTION_PREFIX + serverKey(url));
+  } catch {
+    // ignore
+  }
+}

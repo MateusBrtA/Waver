@@ -13,6 +13,8 @@ interface ServerRailProps {
   unreadDmCount: number;
   /** servidores (serverKey) com mensagens novas em algum canal */
   unreadServerKeys?: Set<string>;
+  /** menções a mim não vistas, por servidor (número vermelho) */
+  mentionServerCounts?: Record<string, number>;
   inVoice: boolean;
   onSelectDms: () => void;
   onSelectServer: () => void;
@@ -33,6 +35,7 @@ export const ServerRail: React.FC<ServerRailProps> = ({
   navArea,
   unreadDmCount,
   unreadServerKeys,
+  mentionServerCounts,
   inVoice,
   onSelectDms,
   onSelectServer,
@@ -93,6 +96,7 @@ export const ServerRail: React.FC<ServerRailProps> = ({
         const hostingThis = entry.mode === 'host' && Boolean(hostStatus?.running);
         const busy = switchingKey === serverKey(entry.serverUrl);
         const hasUnread = Boolean(unreadServerKeys?.has(serverKey(entry.serverUrl)));
+        const mentionCount = mentionServerCounts?.[serverKey(entry.serverUrl)] || 0;
         return (
           <div key={serverKey(entry.serverUrl)} className="group/srv relative flex items-center justify-center w-full">
             {hasUnread && (
@@ -101,6 +105,15 @@ export const ServerRail: React.FC<ServerRailProps> = ({
                 className="absolute top-0 left-1/2 ml-[13px] -mt-[3px] z-10 w-[14px] h-[14px] rounded-full bg-white border-[3px] border-[#1e1f22] pointer-events-none"
                 title="Mensagens novas"
               />
+            )}
+            {mentionCount > 0 && (
+              // menções a você: número vermelho no canto de baixo à direita
+              <span
+                className="absolute bottom-0 left-1/2 ml-[6px] -mb-[3px] z-10 min-w-[22px] h-[20px] px-1 rounded-full bg-[#f23f42] text-white text-[11px] font-bold leading-[14px] text-center border-[3px] border-[#1e1f22] pointer-events-none"
+                title={`${mentionCount} ${mentionCount === 1 ? 'menção' : 'menções'} a você`}
+              >
+                {mentionCount > 99 ? '99+' : mentionCount}
+              </span>
             )}
             <span
               className={`absolute left-0 w-1 bg-white rounded-r-full transition-all ${

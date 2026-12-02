@@ -39,7 +39,15 @@ import {
   saveReadMap,
   seedReadMap,
   unreadChannels,
+  loadMentionMap,
+  saveMentionMap,
+  type MentionMap,
 } from './lib/readState';
+import { messageMentionsMe } from './lib/mentions';
+import { InboxPanel } from './components/InboxPanel';
+import { loadReminders, saveReminders, type Reminder } from './lib/reminders';
+import { getStatusUntil, onStatusUntilChange, setStatusUntil } from './lib/statusTimer';
+import type { MentionItem } from './types';
 import { WebRTCManager } from './lib/webrtc';
 import { SfuJoinInfo, sfuSupported } from './lib/sfuSession';
 import {
@@ -380,6 +388,20 @@ export default function App() {
   const [channelActivity, setChannelActivity] = useState<ChannelActivity>({});
   const [channelActivitySeq, setChannelActivitySeq] = useState(0);
   const [readMap, setReadMap] = useState<ReadMap | null>(null);
+  // menções a mim ainda não vistas, por canal do servidor aberto (o número vermelho); `key` = de qual servidor
+  const [mentionState, setMentionState] = useState<{ key: string; map: MentionMap }>({ key: '', map: {} });
+  // o que o servidor aberto entende (servidor antigo: sem caixa de menções, sem editar, sem jogos...)
+  const [serverFeatures, setServerFeatures] = useState<Set<string>>(() => new Set());
+  // caixa de entrada (menções + lembretes)
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxTab, setInboxTab] = useState<'mentions' | 'reminders'>('mentions');
+  const [mentionItems, setMentionItems] = useState<MentionItem[] | null>(null);
+  const [mentionItemsLoading, setMentionItemsLoading] = useState(false);
+  const [mentionItemsError, setMentionItemsError] = useState('');
+  const [otherServerMentions, setOtherServerMentions] = useState<Record<string, number>>({});
+  const [reminders, setReminders] = useState<Reminder[]>(() => loadReminders());
+  // abrir uma mensagem de outro servidor: troca de servidor e pula até ela quando os canais chegarem
+  const pendingJumpRef = useRef<{ serverKey: string; channelId: string; messageId: string } | null>(null);
   const [otherServerUnread, setOtherServerUnread] = useState<Record<string, boolean>>({});
   const [typingByChannel, setTypingByChannel] = useState<Record<string, Record<string, string>>>({});
   const [sounds, setSounds] = useState<SoundItem[]>([]);
@@ -512,6 +534,8 @@ export default function App() {
 
   // Voice, WebRTC & Audio state
   const [audioSettings, setAudioSettings] = useState<AudioSettings>(loadAudioSettings);
+  const shareMutedSpeakingRef = useRef(false);
+  shareMutedSpeakingRef.current = Boolean(audioSettings.shareMutedSpeaking);
   const [selfSocketId, setSelfSocketId] = useState('');
   const selfSocketIdRef = useRef('');
   selfSocketIdRef.current = selfSocketId;
@@ -533,6 +557,42 @@ export default function App() {
   }, [remotePeers]);
   const [peerVolumes, setPeerVolumes] = useState<Record<string, number>>(loadPeerVolumes);
   const [streamAudioVolume, setStreamAudioVolume] = useState(0.85);
+  // modo de voz só em alguns canais (ex.: apertar para falar na sala da jogatina); neste PC
+  const [voiceModeByChannel, setVoiceModeByChannel] = useState<Record<string, 'vad' | 'ptt'>>(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem('waver_voice_mode_by_channel') || '{}');
+      return raw && typeof raw === 'object' ? raw : {};
+    } catch {
+      return {};
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('waver_voice_mode_by_channel', JSON.stringify(voiceModeByChannel));
+    } catch {}
+  }, [voiceModeByChannel]);
+  // quem está falando mutado agora (sinal de quem ligou a opção): socketId -> até quando mostrar
+  const [mutedSpeakingPeers, setMutedSpeakingPeers] = useState<Record<string, number>>({});
+  // configurações de voz valendo agora: o modo do canal em que estou (se tiver) por cima do geral
+  const channelVoiceMode = activeVoiceChannelId ? voiceModeByChannel[`${serverUrl}|${activeVoiceChannelId}`] : undefined;
+  const effectiveAudioSettings = useMemo<AudioSettings>(
+    () => (channelVoiceMode && channelVoiceMode !== audioSettings.inputMode ? { ...audioSettings, inputMode: channelVoiceMode } : audioSettings),
+    [audioSettings, channelVoiceMode],
+  );
+  // volume do som da tela de cada pessoa (por usuário, lembrado neste PC); sem valor = o volume geral acima
+  const [streamVolumes, setStreamVolumes] = useState<Record<string, number>>(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem('waver_stream_volumes') || '{}');
+      return raw && typeof raw === 'object' ? raw : {};
+    } catch {
+      return {};
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('waver_stream_volumes', JSON.stringify(streamVolumes));
+    } catch {}
+  }, [streamVolumes]);
 
   // Soundboard, Music & Watch-Party Video state
   const [soundToasts, setSoundToasts] = useState<SoundPlayedToast[]>([]);
@@ -559,6 +619,7 @@ export default function App() {
   const activeGroupIdRef = useRef<string | null>(null);
   const viewModeRef = useRef<'chat' | 'voice'>('chat');
   const userRef = useRef<User | null>(null);
+  const readingChannelIdRef = useRef('');
   const localPeerInfoRef = useRef<LanPeer | null>(null);
   const lanPeersRef = useRef<LanPeer[]>([]);
   const rcControllingPeerRef = useRef<{ socketId: string; name: string } | null>(null);
@@ -627,6 +688,18 @@ export default function App() {
       sock.on('voice:record-consent-ask', ({ requestId, from }: { requestId: string; from: string }) => {
         audioEngine.playUiTone('recording_on');
         setRecConsentAsk({ requestId, from });
+      });
+      sock.on('voice:muted-speaking', ({ socketId }: { socketId: string }) => {
+        if (!socketId) return;
+        setMutedSpeakingPeers((prev) => ({ ...prev, [socketId]: Date.now() + 5000 }));
+        window.setTimeout(() => {
+          setMutedSpeakingPeers((prev) => {
+            if (!prev[socketId] || prev[socketId] > Date.now()) return prev;
+            const next = { ...prev };
+            delete next[socketId];
+            return next;
+          });
+        }, 5200);
       });
       sock.on('voice:record-consent-closed', ({ requestId }: { requestId: string }) => {
         setRecConsentAsk((cur) => (cur && cur.requestId === requestId ? null : cur));
@@ -1155,7 +1228,7 @@ export default function App() {
 
   // Global Push-to-Talk (PTT) listener
   useEffect(() => {
-    if (audioSettings.inputMode !== 'ptt' || !activeVoiceChannelId) {
+    if (effectiveAudioSettings.inputMode !== 'ptt' || !activeVoiceChannelId) {
       rtcRef.current?.setPttPressed(false);
       return;
     }
@@ -1217,7 +1290,7 @@ export default function App() {
       window.electronAPI?.setPttKey?.(null);
       rtcRef.current?.setPttPressed(false);
     };
-  }, [audioSettings.inputMode, audioSettings.pttKey, activeVoiceChannelId]);
+  }, [effectiveAudioSettings.inputMode, audioSettings.pttKey, activeVoiceChannelId]);
 
   const handleScanLan = useCallback(() => {
     window.electronAPI?.lanScanNow().then((list) => setLanServers(list)).catch(() => {});
@@ -1275,13 +1348,13 @@ export default function App() {
     );
     audioEngine.setOutputDevice(audioSettings.outputDeviceId);
     audioEngine.setDeafened(deafened || Boolean(user?.serverDeafened));
-    rtcRef.current?.updateSettings(audioSettings);
+    rtcRef.current?.updateSettings(effectiveAudioSettings);
     try {
       localStorage.setItem('pulsecord_audio_settings', JSON.stringify(audioSettings));
     } catch {
       // ignore
     }
-  }, [audioSettings, deafened, user?.serverDeafened, serverUrl]);
+  }, [audioSettings, effectiveAudioSettings, deafened, user?.serverDeafened, serverUrl]);
 
   // Restore saved session OR local serverless identity on boot
   useEffect(() => {
@@ -1590,7 +1663,9 @@ export default function App() {
         if (event.type === 'gamepad' && !perms.gamepad) return;
         window.electronAPI?.rcExecuteInput(event);
       },
+      onInfo: (msg) => showToast(msg, 'info'),
       onMutedMicSpeaking: () => {
+        if (shareMutedSpeakingRef.current) (p2pCallSocketRef.current || socketRef.current)?.emit('voice:muted-speaking');
         audioEngine.playUiTone('muted_speaking_warning');
         setMutedTalkAlert(true);
         if (mutedAlertTimerRef.current) window.clearTimeout(mutedAlertTimerRef.current);
@@ -1689,8 +1764,10 @@ export default function App() {
         dmGroups?: PrivateGroup[];
         sounds: SoundItem[];
         savedGifs: GifItem[];
+        features?: string[];
       }) => {
         setServer(data.server);
+        setServerFeatures(new Set(Array.isArray(data.features) ? data.features.filter((f) => typeof f === 'string') : []));
         setChannels(data.channels);
         // servidor antigo (sem channelActivity): só as mensagens que chegarem com o app aberto acendem a bolinha
         setChannelActivity(data.channelActivity && typeof data.channelActivity === 'object' ? data.channelActivity : {});
@@ -1743,6 +1820,15 @@ export default function App() {
         // Ocupado: sem som de mensagem
         if (userRef.current?.statusType !== 'dnd' && getDesktopPrefs().notificationSound) audioEngine.playUiTone('message_dm');
       }
+    });
+
+    // mensagem editada num grupo
+    socket.on('dm-group:message-updated', ({ groupId, message }: { groupId: string; message: ChatMessage }) => {
+      if (!groupId || !message?.id) return;
+      setGroupMessagesById((prev) => ({
+        ...prev,
+        [groupId]: (prev[groupId] || []).map((m) => (m.id === message.id ? { ...m, ...message } : m)),
+      }));
     });
 
     socket.on('dm-group:message-pinned', ({ groupId, message }: { groupId: string; message: ChatMessage }) => {
@@ -1818,6 +1904,12 @@ export default function App() {
         return { ...prev, [msg.channelId]: nextList };
       });
       desktopNotifyRef.current(msg, 'channel');
+      const meNow = userRef.current;
+      if (meNow && msg?.channelId && readingChannelIdRef.current !== msg.channelId && messageMentionsMe(msg, meNow)) {
+        setMentionState((prev) =>
+          prev.key ? { ...prev, map: { ...prev.map, [msg.channelId]: Math.min(999, (prev.map[msg.channelId] || 0) + 1) } } : prev
+        );
+      }
       if (msg?.channelId && Number(msg.createdAt)) {
         setChannelActivity((prev) => {
           const cur = prev[msg.channelId];
@@ -1882,6 +1974,18 @@ export default function App() {
         ...prev,
         [channelId]: (prev[channelId] || []).map((m) => (m.id === message.id ? message : m)),
       }));
+    });
+
+    // mensagem editada numa DM (o arquivo local de DMs grava a versão nova)
+    socket.on('dm:message-updated', ({ pairKey, message }: { pairKey: string; message: ChatMessage }) => {
+      if (!pairKey || !message?.id) return;
+      setDmMessagesByPair((prev) => {
+        const list = prev[pairKey] || [];
+        if (!list.some((m) => m.id === message.id)) return prev;
+        const next = { ...prev, [pairKey]: list.map((m) => (m.id === message.id ? { ...m, ...message } : m)) };
+        schedulePersistDmArchive(next);
+        return next;
+      });
     });
 
     socket.on('dm:message-pinned', ({ pairKey, message }: { pairKey: string; message: ChatMessage }) => {
@@ -2250,7 +2354,14 @@ export default function App() {
   useEffect(() => {
     setChannelActivity({});
     setReadMap(null);
+    setMentionState({ key: serverUrl || '', map: serverUrl ? loadMentionMap(serverUrl) : {} });
+    setServerFeatures(new Set());
+    setMentionItems(null);
+    setMentionItemsError('');
   }, [serverUrl]);
+  useEffect(() => {
+    if (mentionState.key) saveMentionMap(mentionState.key, mentionState.map);
+  }, [mentionState]);
   useEffect(() => {
     if (user?.id && serverUrl) rememberSelfId(serverUrl, user.id);
   }, [user?.id, serverUrl]);
@@ -2281,6 +2392,221 @@ export default function App() {
     server && navArea === 'server' && !(viewMode === 'voice' && activeVoiceChannelId) && windowFocused
       ? activeTextChannelId || ''
       : '';
+  readingChannelIdRef.current = readingChannelId;
+  // abriu o canal: as menções dele contam como vistas
+  useEffect(() => {
+    if (!readingChannelId) return;
+    setMentionState((prev) => {
+      if (!prev.map[readingChannelId]) return prev;
+      const map = { ...prev.map };
+      delete map[readingChannelId];
+      return { ...prev, map };
+    });
+  }, [readingChannelId]);
+  // canal que foi apagado (ou que não vejo mais) não fica com número
+  useEffect(() => {
+    if (!channels.length) return;
+    setMentionState((prev) => {
+      const ids = Object.keys(prev.map);
+      if (!ids.some((id) => !channels.some((c) => c.id === id))) return prev;
+      const map: MentionMap = {};
+      for (const id of ids) if (channels.some((c) => c.id === id)) map[id] = prev.map[id];
+      return { ...prev, map };
+    });
+  }, [channels]);
+  const mentionTotal = useMemo(() => Object.values(mentionState.map).reduce((a, b) => a + b, 0), [mentionState]);
+  const mentionServerCounts = useMemo(() => {
+    const out: Record<string, number> = { ...otherServerMentions };
+    if (serverUrl) {
+      delete out[serverKey(serverUrl)];
+      if (mentionTotal > 0) out[serverKey(serverUrl)] = mentionTotal;
+    }
+    return out;
+  }, [serverUrl, mentionTotal, otherServerMentions]);
+  const supportsMentionInbox = serverFeatures.has('mentionInbox');
+  // menções que chegaram com o app fechado: o servidor diz quais me marcaram depois do que eu já li
+  useEffect(() => {
+    if (!api || !serverUrl || !readMap || !supportsMentionInbox) return;
+    let stopped = false;
+    const reads = Object.values(readMap).filter((v) => Number(v) > 0);
+    const since = Math.max(Date.now() - 30 * 24 * 3600 * 1000, reads.length ? Math.min(...reads) : Date.now() - 7 * 24 * 3600 * 1000);
+    api
+      .getMentions(since, 100)
+      .then((r) => {
+        if (stopped) return;
+        const counts: MentionMap = {};
+        for (const m of r.mentions || []) {
+          if (m.createdAt > (readMap[m.channelId] ?? 0) && m.channelId !== readingChannelIdRef.current) {
+            counts[m.channelId] = (counts[m.channelId] || 0) + 1;
+          }
+        }
+        setMentionState((prev) => {
+          if (prev.key !== serverUrl) return prev;
+          let changed = false;
+          const map = { ...prev.map };
+          for (const [ch, n] of Object.entries(counts)) {
+            if ((map[ch] || 0) < n) {
+              map[ch] = Math.min(999, n);
+              changed = true;
+            }
+          }
+          return changed ? { ...prev, map } : prev;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      stopped = true;
+    };
+    // uma vez por servidor/conexão (readMap só muda de "nada" para "carregado")
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, serverUrl, Boolean(readMap), supportsMentionInbox, channelActivitySeq]);
+
+  const loadMentionItems = useCallback(() => {
+    if (!api || !supportsMentionInbox) return;
+    setMentionItemsLoading(true);
+    setMentionItemsError('');
+    api
+      .getMentions(Date.now() - 30 * 24 * 3600 * 1000, 60)
+      .then((r) => setMentionItems(r.mentions || []))
+      .catch((err: Error) => setMentionItemsError(err?.message || 'Erro ao carregar.'))
+      .finally(() => setMentionItemsLoading(false));
+  }, [api, supportsMentionInbox]);
+  useEffect(() => {
+    if (inboxOpen && inboxTab === 'mentions') loadMentionItems();
+  }, [inboxOpen, inboxTab, loadMentionItems]);
+  // chegou menção nova com a caixa aberta: atualiza a lista
+  useEffect(() => {
+    if (inboxOpen && inboxTab === 'mentions' && mentionTotal > 0) loadMentionItems();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mentionTotal]);
+
+  const markAllMentionsRead = () => {
+    if (!serverUrl || !readMap) return;
+    const next = { ...readMap };
+    for (const m of mentionItems || []) next[m.channelId] = Math.max(next[m.channelId] ?? 0, m.createdAt);
+    setReadMap(next);
+    saveReadMap(serverUrl, next);
+    setMentionState((prev) => ({ ...prev, map: {} }));
+  };
+
+  // pula até uma mensagem do servidor aberto (ou guarda para quando o outro servidor terminar de abrir)
+  const jumpToChannelMessage = (channelId: string, messageId: string) => {
+    setNavArea('server');
+    setViewMode('chat');
+    setActiveTextChannelId(channelId);
+    setJumpRequest({ id: messageId, seq: Date.now() });
+  };
+  useEffect(() => {
+    const pj = pendingJumpRef.current;
+    if (!pj || !serverUrl || serverKey(serverUrl) !== pj.serverKey) return;
+    if (!channels.some((c) => c.id === pj.channelId)) return;
+    pendingJumpRef.current = null;
+    jumpToChannelMessage(pj.channelId, pj.messageId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channels, serverUrl]);
+
+  const openMentionItem = (m: MentionItem) => {
+    setInboxOpen(false);
+    if (m.threadParentId) {
+      jumpToChannelMessage(m.channelId, m.threadParentId);
+      const parent = (messagesByChannelRef.current[m.channelId] || []).find((x) => x.id === m.threadParentId);
+      if (parent) handleOpenThread(m.channelId, parent);
+    } else jumpToChannelMessage(m.channelId, m.id);
+  };
+
+  // ---- lembretes
+  const serverUrlRef = useRef(serverUrl);
+  serverUrlRef.current = serverUrl;
+  useEffect(() => saveReminders(reminders), [reminders]);
+  const remindersRef = useRef(reminders);
+  remindersRef.current = reminders;
+  useEffect(() => {
+    const tick = () => {
+      const now = Date.now();
+      const due = remindersRef.current.filter((r) => !r.firedAt && r.dueAt <= now);
+      if (!due.length) return;
+      setReminders((prev) => prev.map((r) => (due.some((d) => d.id === r.id) ? { ...r, firedAt: now } : r)));
+      const r = due[0];
+      const where = r.scope === 'channel' ? `#${r.channelName || 'canal'}` : r.channelName || r.authorName;
+      const more = due.length > 1 ? ` (+${due.length - 1})` : '';
+      showToast(`⏰ Lembrete${more}: ${r.authorName} em ${where} — ${r.snippet.slice(0, 120)}`, 'info');
+      if (getDesktopPrefs().notificationSound && userRef.current?.statusType !== 'dnd') audioEngine.playUiTone('mention');
+      if (!document.hasFocus() && window.electronAPI?.showNotification && getDesktopPrefs().notifications) {
+        window.electronAPI
+          .showNotification({
+            title: `⏰ Lembrete${more}`,
+            body: `${r.authorName} em ${where}: ${r.snippet}`.slice(0, 220),
+            route:
+              r.scope === 'dm' && r.peerUserId
+                ? { type: 'dm', userId: r.peerUserId }
+                : r.scope === 'channel' && r.channelId && serverKey(r.serverUrl) === serverKey(serverUrlRef.current || '')
+                ? { type: 'channel', id: r.channelId }
+                : null,
+            silent: true,
+          })
+          .catch(() => {});
+      }
+    };
+    tick();
+    const t = window.setInterval(tick, 15_000);
+    return () => window.clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const firedReminders = reminders.filter((r) => r.firedAt).length;
+
+  const addReminder = (msg: ChatMessage, dueAt: number, ctx: { scope: Reminder['scope']; channelId?: string; channelName?: string; peerUserId?: string; groupId?: string }) => {
+    const snippet =
+      (msg.content || '').replace(/\s+/g, ' ').trim().slice(0, 200) ||
+      (msg.attachments?.length ? '📎 Anexo' : msg.gifUrl ? 'GIF' : msg.poll ? `📊 ${msg.poll.question}` : 'Mensagem');
+    const r: Reminder = {
+      id: `rem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      dueAt,
+      createdAt: Date.now(),
+      firedAt: null,
+      serverUrl: serverUrl || '',
+      serverName: server?.name || 'Servidor',
+      messageId: msg.id,
+      authorName: msg.authorName || 'Alguém',
+      snippet,
+      ...ctx,
+    };
+    setReminders((prev) => [...prev.filter((x) => !(x.messageId === msg.id && !x.firedAt)), r].sort((a, b) => a.dueAt - b.dueAt));
+    const when = new Date(dueAt);
+    const sameDay = when.toDateString() === new Date().toDateString();
+    showToast(
+      `⏰ Vou te lembrar ${sameDay ? 'às' : 'em ' + when.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' }) + ' às'} ${when.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}.`,
+      'info'
+    );
+  };
+  const openReminder = async (r: Reminder) => {
+    setInboxOpen(false);
+    if (r.scope === 'dm' && r.peerUserId) {
+      setNavArea('dms');
+      setActiveGroupId(null);
+      setActiveDmUserId(r.peerUserId);
+      setViewMode('chat');
+      setJumpRequest({ id: r.messageId, seq: Date.now() });
+    } else if (r.scope === 'group' && r.groupId) {
+      setNavArea('dms');
+      setActiveDmUserId(null);
+      setActiveGroupId(r.groupId);
+      setViewMode('chat');
+      setJumpRequest({ id: r.messageId, seq: Date.now() });
+    } else if (r.channelId) {
+      if (serverUrl && serverKey(r.serverUrl) === serverKey(serverUrl)) jumpToChannelMessage(r.channelId, r.messageId);
+      else {
+        const entry = savedServers.find((sv) => serverKey(sv.serverUrl) === serverKey(r.serverUrl));
+        if (!entry) {
+          showError('Esse lembrete é de um servidor que não está mais salvo.');
+          return;
+        }
+        pendingJumpRef.current = { serverKey: serverKey(r.serverUrl), channelId: r.channelId, messageId: r.messageId };
+        await handleSwitchSavedServer(entry);
+      }
+    }
+    if (r.firedAt) setReminders((prev) => prev.filter((x) => x.id !== r.id));
+  };
+  const inboxBadge = mentionTotal + firedReminders;
   // o canal aberto na tela (com o app em foco) conta como lido
   useEffect(() => {
     if (!readingChannelId || !readMap || !serverUrl) return;
@@ -2303,6 +2629,7 @@ export default function App() {
     const activeKey = serverKey(serverUrl || '');
     const check = async () => {
       const result: Record<string, boolean> = {};
+      const mentionCounts: Record<string, number> = {};
       await Promise.all(
         savedServers
           .filter((s) => s.token && serverKey(s.serverUrl) !== activeKey)
@@ -2322,12 +2649,33 @@ export default function App() {
                 saveReadMap(s.serverUrl, read);
               }
               result[serverKey(s.serverUrl)] = unreadChannels(act, read, loadSelfId(s.serverUrl)).size > 0;
+              // menções a mim depois do que já li (servidor 4.6+; servidor antigo responde 404 e fica só a bolinha)
+              try {
+                const reads = Object.values(read).filter((v) => Number(v) > 0);
+                const since = Math.max(Date.now() - 30 * 24 * 3600 * 1000, reads.length ? Math.min(...reads) : Date.now());
+                const mr = await fetch(`${s.serverUrl.replace(/\/+$/, '')}/api/mentions?since=${Math.floor(since)}&limit=100`, {
+                  headers: { Authorization: `Bearer ${s.token}` },
+                  signal: AbortSignal.timeout(8000),
+                });
+                if (mr.ok) {
+                  const md = await mr.json();
+                  const readNow = read;
+                  mentionCounts[serverKey(s.serverUrl)] = (Array.isArray(md?.mentions) ? md.mentions : []).filter(
+                    (m: MentionItem) => m && m.createdAt > (readNow[m.channelId] ?? 0)
+                  ).length;
+                }
+              } catch {
+                // sem menções desse servidor agora
+              }
             } catch {
               // servidor fora do ar: sem bolinha
             }
           })
       );
-      if (!stopped) setOtherServerUnread(result);
+      if (!stopped) {
+        setOtherServerUnread(result);
+        setOtherServerMentions(mentionCounts);
+      }
     };
     check();
     const t = window.setInterval(check, 60_000);
@@ -3191,19 +3539,22 @@ export default function App() {
       if (!ch) return;
       const level = channelNotifyMap[msg.channelId] || serverNotifyLevel;
       if (level === 'nothing') return;
-      if (level === 'mentions') {
-        const text = (msg.content || '').toLowerCase();
-        const mentioned =
-          text.includes('@everyone') ||
-          text.includes('@here') ||
-          text.includes('@' + (me.displayName || '').toLowerCase()) ||
-          text.includes('@' + (me.username || '').toLowerCase()) ||
-          (Boolean(msg.replyTo?.authorName) && msg.replyTo?.authorName === me.displayName);
-        if (!mentioned) return;
-      }
-      title = `${msg.authorName} (#${ch.name})`;
+      const mentioned =
+        messageMentionsMe(msg, me) || (Boolean(msg.replyTo?.authorName) && msg.replyTo?.authorName === me.displayName);
+      if (level === 'mentions' && !mentioned) return;
+      title = msg.mentionEveryone
+        ? `📢 ${msg.authorName} avisou todos em #${ch.name}`
+        : mentioned
+        ? `${msg.authorName} marcou você em #${ch.name}`
+        : `${msg.authorName} (#${ch.name})`;
       route = { type: 'channel', id: ch.id };
-      playSound();
+      if (mentioned && prefs.notificationSound && !deafened && !(focused && viewing)) audioEngine.playUiTone('mention');
+      else playSound();
+      // aviso para todos com o app aberto em outra tela: mostra também aqui dentro
+      if (msg.mentionEveryone && focused && !viewing) {
+        const preview = (msg.content || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+        showToast(`📢 ${msg.authorName} em #${ch.name}: ${preview}`, 'info');
+      }
     }
     if (focused || !prefs.notifications || !window.electronAPI?.showNotification) return;
     const body =
@@ -3583,11 +3934,58 @@ export default function App() {
       if (opts?.auto && st === 'idle') localStorage.setItem(AUTO_AWAY_KEY, '1');
       else localStorage.removeItem(AUTO_AWAY_KEY);
     } catch {}
+    // escolheu outro status na mão: o tempo do anterior não vale mais (quem chama com tempo grava depois)
+    if (!opts?.auto) setStatusUntil({ status: null });
     if (me.statusType === st) return;
     setUser((prev) => (prev ? { ...prev, statusType: st } : prev));
     socketRef.current?.emit('user:status', { statusType: st });
     if (!opts?.auto) persistLocalGlobalProfile({ statusType: st }).catch(() => {});
   }, []);
+
+  // "Ocupado por 1 hora" / balão "até hoje": volta sozinho quando o tempo acaba e avisa o servidor do prazo
+  // (o servidor também limpa sozinho se o app estiver fechado nessa hora)
+  const statusSyncRef = useRef('');
+  useEffect(() => {
+    if (!user?.id) return;
+    const check = () => {
+      const me = userRef.current;
+      if (!me) return;
+      const until = getStatusUntil();
+      const now = Date.now();
+      if (until.status && until.status <= now) {
+        setStatusUntil({ status: null });
+        if (me.statusType !== 'online') {
+          setUser((prev) => (prev ? { ...prev, statusType: 'online' } : prev));
+          socketRef.current?.emit('user:status', { statusType: 'online' });
+          persistLocalGlobalProfile({ statusType: 'online' }).catch(() => {});
+        }
+        return;
+      }
+      if (until.custom && until.custom <= now) {
+        setStatusUntil({ custom: null });
+        if (me.customStatusText || me.customStatusEmoji) {
+          setUser((prev) => (prev ? { ...prev, customStatusText: '', customStatusEmoji: '' } : prev));
+          socketRef.current?.emit('user:status', { customStatusText: '', customStatusEmoji: '' });
+          persistLocalGlobalProfile({ customStatusText: '', customStatusEmoji: '' }).catch(() => {});
+        }
+        return;
+      }
+      const statusExpiresAt = me.statusType !== 'online' ? until.status : null;
+      const customStatusExpiresAt = me.customStatusText || me.customStatusEmoji ? until.custom : null;
+      const key = `${socketRef.current?.id || ''}|${statusExpiresAt || 0}|${customStatusExpiresAt || 0}`;
+      if (socketRef.current?.connected && key !== statusSyncRef.current) {
+        statusSyncRef.current = key;
+        socketRef.current.emit('user:status', { statusExpiresAt, customStatusExpiresAt });
+      }
+    };
+    check();
+    const t = window.setInterval(check, 10_000);
+    const off = onStatusUntilChange(() => window.setTimeout(check, 50));
+    return () => {
+      window.clearInterval(t);
+      off();
+    };
+  }, [user?.id, user?.statusType, user?.customStatusText, user?.customStatusEmoji]);
 
   // Ausente automático: só para quem está "Disponível". Depois de 10 min sem mexer no app e sem som saindo
   // do microfone, vira Ausente; ao clicar/teclar no app (ou voltar a falar) volta na hora para Disponível.
@@ -4888,6 +5286,29 @@ export default function App() {
         </div>
       )}
 
+      {inboxOpen && user && (
+        <InboxPanel
+          tab={inboxTab}
+          onTabChange={setInboxTab}
+          supportsMentions={supportsMentionInbox}
+          serverName={server?.name || ''}
+          mentions={mentionItems}
+          mentionsLoading={mentionItemsLoading}
+          mentionsError={mentionItemsError}
+          readMap={readMap}
+          members={members}
+          selfId={user.id}
+          serverUrl={serverUrl}
+          reminders={reminders}
+          onRefreshMentions={loadMentionItems}
+          onOpenMention={openMentionItem}
+          onMarkAllRead={markAllMentionsRead}
+          onOpenReminder={openReminder}
+          onDeleteReminder={(id) => setReminders((prev) => prev.filter((r) => r.id !== id))}
+          onClose={() => setInboxOpen(false)}
+        />
+      )}
+
       {/* Floating Toast Notification */}
       {toast && (
         <div
@@ -4922,6 +5343,7 @@ export default function App() {
           blockedUserIds={blockedUserIds}
           notWatching={notWatching}
           streamAudioVolume={streamAudioVolume}
+          streamVolumes={streamVolumes}
           deafened={deafened || Boolean(user.serverDeafened)}
           outputDeviceId={audioSettings.outputDeviceId}
         />
@@ -4937,6 +5359,7 @@ export default function App() {
           navArea={navArea}
           unreadDmCount={totalUnreadDms}
           unreadServerKeys={unreadServerKeys}
+          mentionServerCounts={mentionServerCounts}
           inVoice={Boolean(activeVoiceChannelId)}
           onSelectDms={() => {
             setNavArea('dms');
@@ -4995,6 +5418,7 @@ export default function App() {
             pinnedChannelIds={pinnedChannelIds}
             mutedChannelIds={mutedChannelIds}
             unreadChannelIds={unreadChannelIds}
+            mentionCounts={mentionState.map}
             hideMutedChannels={hideMutedChannels}
             activeTextChannelId={activeTextChannel?.id || ''}
             activeVoiceChannelId={activeVoiceChannelId}
@@ -5199,7 +5623,13 @@ export default function App() {
                   ...(participant ? { [participant.userId]: vol } : {}),
                 }));
               }}
-              onStreamAudioVolumeChange={setStreamAudioVolume}
+              onStreamAudioVolumeChange={(vol, userId) => {
+                if (userId) setStreamVolumes((prev) => ({ ...prev, [userId]: vol }));
+                else setStreamAudioVolume(vol);
+              }}
+              streamVolumes={streamVolumes}
+              mutedSpeakingPeers={mutedSpeakingPeers}
+              gamesEnabled={Boolean(p2pCallSocketRef.current) || serverFeatures.has('games')}
               clockOffsetMs={clockOffsetMs}
               rcControllingPeer={rcControllingPeer}
               rcRemoteHostBusy={rcRemoteHostBusy}
@@ -5395,6 +5825,18 @@ export default function App() {
                 showMembers={false}
                 onToggleMembers={() => {}}
                 onReturnToVoice={() => setViewMode('voice')}
+                onToggleInbox={() => {
+                  setInboxTab(mentionTotal > 0 || !firedReminders ? 'mentions' : 'reminders');
+                  setInboxOpen((v) => !v);
+                }}
+                inboxCount={inboxBadge}
+                onRemindMessage={(m, at) => addReminder(m, at, { scope: 'group', groupId: activeGroup.id, channelName: activeGroup.name })}
+                onEditMessage={
+                  serverFeatures.has('editMessages') && !(activeGroup.isLanP2p || !server)
+                    ? (m, content) => emitAck('dm-group:edit', { groupId: activeGroup.id, messageId: m.id, content })
+                    : undefined
+                }
+                jumpRequest={jumpRequest}
                 onStartGroupCall={handleStartGroupCall}
                 onOpenGroupSettings={(g) => setGroupModal({ mode: 'settings', group: g })}
                 onOpenTrello={() => handleOpenTrello(`group:${activeGroup.id}`, activeGroup.name)}
@@ -5457,6 +5899,20 @@ export default function App() {
                 }}
                 onUserClick={handleOpenUserProfilePopout}
                 onUserContextMenu={handleOpenUserContextMenu}
+                onToggleInbox={() => {
+                  setInboxTab(mentionTotal > 0 || !firedReminders ? 'mentions' : 'reminders');
+                  setInboxOpen((v) => !v);
+                }}
+                inboxCount={inboxBadge}
+                onRemindMessage={(m, at) =>
+                  addReminder(m, at, { scope: 'dm', peerUserId: activeDmPeer.id, channelName: activeDmPeer.displayName })
+                }
+                onEditMessage={
+                  serverFeatures.has('editMessages') && !activeDmIsLanPeer
+                    ? (m, content) => emitAck('dm:edit', { toUserId: activeDmPeer.id, messageId: m.id, content })
+                    : undefined
+                }
+                jumpRequest={jumpRequest}
                 onSendMessage={handleSendMessage}
               />
             ) : (
@@ -5523,6 +5979,19 @@ export default function App() {
                 onOpenEvents={api ? () => setShowEvents(true) : undefined}
                 upcomingEventsCount={upcomingEventsCount}
                 jumpRequest={jumpRequest}
+                onToggleInbox={() => {
+                  setInboxTab(mentionTotal > 0 || !firedReminders ? 'mentions' : 'reminders');
+                  setInboxOpen((v) => !v);
+                }}
+                inboxCount={inboxBadge}
+                onRemindMessage={(m, at) =>
+                  addReminder(m, at, { scope: 'channel', channelId: activeTextChannel.id, channelName: activeTextChannel.name })
+                }
+                onEditMessage={
+                  serverFeatures.has('editMessages')
+                    ? (m, content) => emitAck('chat:edit', { channelId: activeTextChannel.id, messageId: m.id, content })
+                    : undefined
+                }
                 onTyping={(isTyping) =>
                   socketRef.current?.emit('chat:typing', { channelId: activeTextChannel.id, isTyping })
                 }
@@ -5719,9 +6188,10 @@ export default function App() {
           contextScope={navArea === 'dms' ? 'dm' : 'server'}
           anchor={{ x: profilePopout.x, y: profilePopout.y }}
           onClose={() => setProfilePopout(null)}
-          onSetStatus={(st) => {
+          onSetStatus={(st, until) => {
             autoAwayActiveRef.current = false;
             applySelfStatus(st);
+            if (until && st !== 'online') setStatusUntil({ status: until });
             setProfilePopout(null);
           }}
           onOpenFullProfile={(editMode) => {
@@ -6078,6 +6548,22 @@ export default function App() {
           onSetNotifyLevel={(lvl) => {
             const id = channelContextMenu.channel.id;
             setChannelNotifyMap((prev) => ({ ...prev, [id]: lvl }));
+          }}
+          voiceMode={voiceModeByChannel[`${serverUrl}|${channelContextMenu.channel.id}`] || 'default'}
+          onSetVoiceMode={(mode) => {
+            const key = `${serverUrl}|${channelContextMenu.channel.id}`;
+            setVoiceModeByChannel((prev) => {
+              const next = { ...prev };
+              if (mode === 'default') delete next[key];
+              else next[key] = mode;
+              return next;
+            });
+            showToast(
+              mode === 'default'
+                ? `#${channelContextMenu.channel.name}: modo de voz igual às configurações.`
+                : `#${channelContextMenu.channel.name}: ${mode === 'ptt' ? 'apertar para falar' : 'detecção de voz'} neste canal.`,
+              'info',
+            );
           }}
           onMoveToCategory={(catId) => {
             api

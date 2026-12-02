@@ -545,6 +545,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
 
+                  <label className="flex items-start justify-between gap-3 cursor-pointer p-2.5 rounded-lg bg-[#2b2d31]">
+                    <span>
+                      <span className="block text-white font-semibold">Avisar a call quando eu falar mutado</span>
+                      <span className="block text-[11px] text-[#949ba4]">
+                        Mostra "falando mutado" no seu card para os outros (nenhum som é enviado). Bom para quando você
+                        esquece o microfone desligado.
+                      </span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(audioSettings.shareMutedSpeaking)}
+                      onChange={(e) => onUpdateAudioSettings({ ...audioSettings, shareMutedSpeaking: e.target.checked })}
+                      className="w-4 h-4 mt-0.5 accent-[#5865f2] shrink-0"
+                    />
+                  </label>
+
                   {audioSettings.inputMode === 'vad' ? (
                     <div className="space-y-2.5 pt-1">
                       <label className="flex items-center justify-between cursor-pointer">

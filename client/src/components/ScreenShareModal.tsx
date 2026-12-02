@@ -34,6 +34,20 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({ onClose, onS
   const [maxBitrateMbps, setMaxBitrateMbps] = useState<number>(22);
   const [contentMode, setContentMode] = useState<'motion' | 'detail'>('motion');
   const [shareAudio, setShareAudio] = useState<boolean>(true);
+  // janela escolhida: o som pode ser só daquele app (lembrado neste PC)
+  const [audioScope, setAudioScope] = useState<'system' | 'app'>(() => {
+    try {
+      return localStorage.getItem('waver_share_audio_scope') === 'app' ? 'app' : 'system';
+    } catch {
+      return 'system';
+    }
+  });
+  const pickAudioScope = (v: 'system' | 'app') => {
+    setAudioScope(v);
+    try {
+      localStorage.setItem('waver_share_audio_scope', v);
+    } catch {}
+  };
   const [lowLatencyGaming, setLowLatencyGaming] = useState<boolean>(true);
 
   const loadSources = async () => {
@@ -57,6 +71,7 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({ onClose, onS
 
   const filteredSources = sources.filter((s) => s.kind === sourceTab);
   const selectedSource = sources.find((s) => s.id === selectedSourceId);
+  const isWindowSource = isElectron && selectedSource?.kind === 'window';
 
   const handleStart = () => {
     onStart({
@@ -68,6 +83,7 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({ onClose, onS
       maxBitrateMbps: qualityMode === 'auto' ? (lowLatencyGaming ? 22 : 14) : maxBitrateMbps,
       contentMode,
       shareAudio,
+      audioScope: isWindowSource ? audioScope : 'system',
       lowLatencyGaming,
     });
   };
@@ -341,6 +357,30 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({ onClose, onS
               className="w-5 h-5 accent-[#23a55a] cursor-pointer"
             />
           </label>
+          {shareAudio && isWindowSource && (
+            <div className="grid grid-cols-2 gap-2">
+              {(
+                [
+                  ['system', 'PC inteiro', 'Tudo que toca no PC, menos as vozes da call'],
+                  ['app', 'Só o som deste app', `Só o que ${selectedSource?.name ? `"${selectedSource.name.slice(0, 28)}"` : 'a janela'} tocar (se ficar mudo, use PC inteiro)`],
+                ] as const
+              ).map(([val, lbl, hint]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => pickAudioScope(val)}
+                  className={`text-left px-3 py-2 rounded-lg border cursor-pointer ${
+                    audioScope === val
+                      ? 'bg-[#23a55a]/15 border-[#23a55a] text-white'
+                      : 'bg-[#232428] border-[#1e1f22] text-[#b5bac1] hover:border-[#3f4147]'
+                  }`}
+                >
+                  <div className="text-xs font-semibold">{lbl}</div>
+                  <div className="text-[11px] text-[#949ba4] truncate">{hint}</div>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="px-5 py-3.5 bg-[#232428] border-t border-[#1e1f22] flex items-center justify-between">
